@@ -23,6 +23,7 @@ import * as sysproxy from './sysproxy.js'
 import * as termproxy from './termproxy.js'
 import { graphicalEnv } from './open.js'
 import { validate } from './config.js'
+import { IS_LINUX, IS_WIN, OPENER, PLATFORM_LABEL } from './platform.js'
 
 /** 生成的配置用的是 1.12 schema，比这个旧的内核会因为未知字段直接起不来 */
 const MIN_CORE = [1, 12]
@@ -193,6 +194,13 @@ async function checkPorts(running) {
       detail: `主端口 ${s.mainPort} / Clash API ${s.clashApiPort} 及各节点端口都空着`
     }
   }
+  // 「看看是谁占着」的命令各平台不一样：Linux ss / macOS lsof / Windows netstat
+  const whoCmd = (port) =>
+    IS_WIN
+      ? `  netstat -ano | findstr :${port}`
+      : IS_LINUX
+        ? `  ss -ltnp 'sport = :${port}'`
+        : `  lsof -nP -iTCP:${port} -sTCP:LISTEN`
   return {
     id: 'ports',
     title: '端口占用',
@@ -200,7 +208,7 @@ async function checkPorts(running) {
     detail: busy.map((b) => `${b.port}（${b.who}）已被占用`).join('\n'),
     more:
       '内核启动时抢不到端口就会立刻退出。看看是谁占着：\n' +
-      busy.map((b) => `  ss -ltnp 'sport = :${b.port}'`).join('\n') +
+      busy.map((b) => whoCmd(b.port)).join('\n') +
       '\n通常是上一次没退干净，或者别的代理客户端在跑。改端口也行。'
   }
 }
@@ -286,6 +294,11 @@ function checkRulesets() {
 function checkTun() {
   const s = getState().settings
   const cap = core.tunCapability()
+  // 平台不支持不是故障。这一项在 macOS / Windows 的检查表里本来就被裁掉了（见 run()），
+  // 这里是兜底：万一哪天被无条件调用，也不该给出一条「缺少 CAP_NET_ADMIN」的红叉
+  if (cap.reason === 'platform') {
+    return { id: 'tun', title: 'TUN 权限', level: 'info', detail: 'TUN 仅支持 Linux', more: cap.hint }
+  }
   const polkit = setup.polkitRuleStatus()
 
   if (cap.ok) {
@@ -436,6 +449,16 @@ async function checkSysproxy() {
  */
 function checkTermProxy() {
   const t = termproxy.state()
+  // Windows：没有 rc 接管这回事（后续版本做 PowerShell $PROFILE），只给复制命令
+  if (!t.supported) {
+    return {
+      id: 'termproxy',
+      title: '终端代理接管',
+      level: 'info',
+      detail: '此平台暂不支持自动接管（后续版本提供）',
+      more: `${t.note}\n现在开着的终端可以粘贴这一行：\n${t.sourceLine}`
+    }
+  }
   const broken = t.shells.filter((x) => x.dangling)
   if (broken.length) {
     return {
@@ -469,13 +492,33 @@ function checkTermProxy() {
     detail: '未接管 —— 终端里的 curl / git / npm / pip / apt 目前不走代理',
     more:
       '图形程序的代理由「系统代理」管，命令行工具一概不认那套，它们只看 http_proxy 这类环境变量。' +
-      '要么在这里点一下接管（往 shell 启动脚本挂一段，以后新开的终端自动带上），要么开 TUN 全局代理。',
+      '在这里点一下接管就能往 shell 启动脚本挂一段，以后新开的终端自动带上。' +
+      // 没接管时还能拿什么兜底，各平台能给的不一样
+      (IS_LINUX
+        ? '也可以开 TUN 全局代理，或者走「系统代理」。'
+        : '本平台暂时没有 TUN / 系统代理接管，更彻底的办法是把程序直接指向某个节点的独立端口。'),
     fix: { action: 'takeover-terminal', label: '接管终端代理' }
   }
 }
 
 function checkGraphical() {
   const g = graphicalEnv()
+  // macOS / Windows 各有一个系统自带的 opener，不存在"装没装"的问题
+  if (!IS_LINUX) {
+    // OPENER 为 null 只可能是没见过的平台（platform.js 只给 win / mac 定义了它），
+    // 直接拼进文案会变成「没找到 null」，所以给个说得通的说法
+    const opener = OPENER || '系统自带的文件管理器'
+    if (g.ok && has(OPENER)) {
+      return { id: 'graphical', title: '打开配置文件夹', level: 'ok', detail: `可用：${opener}` }
+    }
+    return {
+      id: 'graphical',
+      title: '打开配置文件夹',
+      level: 'warn',
+      detail: `没找到 ${opener}，点按钮时会退而复制路径`,
+      more: `手动打开：${DATA_DIR}`
+    }
+  }
   const openers = ['xdg-open', 'nemo', 'nautilus', 'thunar', 'dolphin', 'caja', 'pcmanfm'].filter(has)
   if (g.ok && openers.length) {
     return {
@@ -560,6 +603,9 @@ export async function run(ctx = {}) {
   const st = core.status()
   const running = !!st.running
 
+  // Linux 特有机制（getcap/pkexec/gsettings/systemd 桌面集成、iproute2 残留探测）
+  // 在 macOS / Windows 上要么不存在要么玩法完全不同 —— 硬查只会出一排假红叉。
+  // 各平台的检查项集合见 README 平台矩阵；对应的一键修动作也随检查项一起消失。
   const checks = [
     checkNode(),
     checkCore(),
@@ -567,14 +613,13 @@ export async function run(ctx = {}) {
     await checkPorts(running),
     checkConfigIssues(),
     checkRulesets(),
-    checkTun(),
-    checkStaleTun(),
-    checkConflicts(),
-    await checkEscalation(),
-    await checkSysproxy(),
+    ...(IS_LINUX ? [checkTun(), checkStaleTun()] : []),
+    // ps -eo 是 POSIX，macOS 有；Windows 没有 ps
+    ...(!IS_WIN ? [checkConflicts()] : []),
+    ...(IS_LINUX ? [await checkEscalation(), await checkSysproxy()] : []),
     checkTermProxy(),
     checkGraphical(),
-    checkDesktop(),
+    ...(IS_LINUX ? [checkDesktop()] : []),
     checkCoreRunning(running, st)
   ]
 
@@ -605,7 +650,8 @@ export async function run(ctx = {}) {
       user: os.userInfo().username,
       dataDir: DATA_DIR,
       appDir: ROOT,
-      desktop: process.env.XDG_CURRENT_DESKTOP || '未知',
+      // Linux 才有 XDG_CURRENT_DESKTOP 的概念；别的平台直接写平台名
+      desktop: process.env.XDG_CURRENT_DESKTOP || (IS_LINUX ? '未知' : PLATFORM_LABEL),
       root: process.getuid ? process.getuid() === 0 : false
     }
   }
@@ -635,7 +681,14 @@ export function textReport(result) {
   return lines.join('\n')
 }
 
-/** 排查页上"一键修"按钮的白名单。前端传上来的 action 必须在这里面。 */
+/**
+ * 排查页上"一键修"按钮的白名单。前端传上来的 action 必须在这里面。
+ *
+ * 平台边界：download-core / download-rulesets / takeover-terminal / apply 全平台可用；
+ * authorize-tun / recover-tun / restart-network / install-desktop 只在 Linux 的检查项里
+ * 会出现（run() 里已按平台裁剪检查项），非 Linux 直接调 API 也会被对应函数以
+ * reason:'platform' 拒绝，不会误做事。
+ */
 export const FIX_ACTIONS = [
   'download-core',
   'download-rulesets',

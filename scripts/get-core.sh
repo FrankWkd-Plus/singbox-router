@@ -7,6 +7,9 @@
 #   SB_MIRROR=https://ghfast.top/ bash scripts/get-core.sh    # GitHub 不通时走镜像
 #   https_proxy=http://127.0.0.1:10814 bash scripts/get-core.sh
 #
+# 支持 Linux 和 macOS（脚本用 macOS 自带的 bash 3.2 语法写成）。
+# Windows 不用这个脚本 —— 面板（node server.js）设置里的「下载内核」会下 zip 并自动解压。
+#
 # 注：本项目生成的配置使用 sing-box 1.12+ 的 schema（新版 DNS server、action 字段、
 #     远程 .srs 规则集），低于 1.12 的内核会因未知字段而启动失败。
 
@@ -33,7 +36,14 @@ case "$(uname -m)" in
 esac
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-[ "$OS" = "linux" ] || log "注意：当前系统是 $OS，脚本主要面向 Linux"
+# Git Bash / MSYS 下 uname 是 MINGW64_NT-…；zip 资产面板会下，这里直接拦住
+case "$OS" in
+  linux) ;;
+  darwin) log "macOS：下载 darwin 资产（brew 装的 sing-box 也可以，在面板设置里填路径）" ;;
+  mingw*|msys*|cygwin*|windows*)
+    die "Windows 不用这个脚本 —— 打开面板（node server.js），设置里点「下载内核」即可" ;;
+  *) log "注意：当前系统是 $OS，脚本只在 Linux / macOS 上验证过" ;;
+esac
 
 # ------------------------------------------------------------------ 版本确定
 VERSION="${SB_VERSION:-}"

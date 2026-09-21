@@ -12,10 +12,16 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DATA_DIR, settings } from './store.js'
 import { ENV_SH, writeSnippets } from './termproxy.js'
+import { IS_LINUX } from './platform.js'
 
 const exec = promisify(execFile)
 
 const BACKUP = path.join(DATA_DIR, 'sysproxy-backup.json')
+
+/**
+ * 非 Linux 平台（macOS networksetup / Windows 注册表）的接管在后续版本提供。
+ * available() 恒 false + state().supported=false，前端据此禁用开关并说明原因。
+ */
 
 /**
  * 给终端用的 export 片段。
@@ -45,8 +51,9 @@ let availablePromise = null
  *  面板退出钩子跟着挂住，被 systemd 硬杀后系统代理就永远指着死端口了 */
 const GSETTINGS_TIMEOUT = 8000
 
-/** gsettings 是否可用（命令存在且 schema 已安装） */
+/** gsettings 是否可用（命令存在且 schema 已安装）；非 Linux 平台恒不可用 */
 export function available() {
+  if (!IS_LINUX) return Promise.resolve(false)
   if (!availablePromise) {
     availablePromise = exec('gsettings', ['get', 'org.gnome.system.proxy', 'mode'], { timeout: GSETTINGS_TIMEOUT })
       .then(() => true)
@@ -80,6 +87,7 @@ export function state() {
   const b = readBackup()
   const s = settings()
   return {
+    supported: IS_LINUX,
     managed: !!b,
     host: '127.0.0.1',
     port: Number(s.mainPort),
@@ -95,6 +103,9 @@ function writeEnvFile() {
 
 /** 接管系统代理，指向本机主端口 */
 export async function apply() {
+  if (!IS_LINUX) {
+    throw new Error('当前平台暂不支持系统代理自动接管（开发中）：macOS / Windows 版请用「终端代理」或把程序指向节点的独立端口')
+  }
   if (!(await available())) {
     throw new Error('当前桌面环境不支持 gsettings，无法自动接管系统代理')
   }

@@ -49,7 +49,7 @@ Electron / Chromium 壳的代理客户端，托盘挂一天就是一天的内存
 | 出问题怎么排查 | 看日志、问群 | 看日志、问群 | ✅ **15 项体检**：权限 / 冲突 / 残留 / 端口 / 配置，能修的直接给按钮 |
 | 命令行代理 | 手动 export | 手动 export | ✅ 一键接管：往 shell rc 挂 source 片段，新终端自动走代理 |
 | 常驻内存 | Electron 壳数百 MB 起 | 视实现 | ✅ **182MB**（实测，含内核） |
-| 跨平台 | ✅ | ✅（Windows 优先） | ❌ **Linux 桌面专用**（gsettings / GTK / systemd） |
+| 跨平台 | ✅ | ✅（Windows 优先） | 🚧 Linux 全功能 / macOS·Windows 核心面板（dev 分支） |
 | 订阅生态 / 配置模板 / 覆写 | ✅ 最强 | ✅ | ❌ 刻意不做 —— 订阅只管拿节点，端口和开关永远保留 |
 
 一句话总结取舍：**Clash 把「自动猜」做到了极致，本项目把「显式指定」做到了极致。** 规则引擎我们也有（域名 / IP / 进程、正则、顺序即优先级、可选国内自动分流），但它永远排在端口直绑之下 —— 你显式指定的东西，不会被一层猜测静默推翻。
@@ -121,13 +121,29 @@ export https_proxy=http://127.0.0.1:20803                # 当前 shell 走日�
 git clone https://github.com/FrankWkd-Plus/singbox-router.git
 cd singbox-router
 
-bash scripts/get-core.sh     # 下载内核到 ./bin/sing-box
+bash scripts/get-core.sh     # Linux / macOS：下载内核到 ./bin/sing-box
 node server.js               # 启动面板
 ```
 
 打开 <http://127.0.0.1:8899> → 订阅或导入节点 → 点「启动」。
 
+- macOS 也可以 `brew install sing-box` 后在设置里填 `/opt/homebrew/bin/sing-box`
+- Windows 不用脚本：面板「设置 → 下载内核」直接下 zip 并自动解压（PowerShell 里 `node server.js` 起面板）
+
 下载被墙时：`SB_MIRROR=https://ghfast.top/ bash scripts/get-core.sh`，或 `https_proxy=...`，或在设置里直接填一个已有的 sing-box 路径。内核也可以在面板「排查」页一键下载。
+
+### 平台支持
+
+| 功能 | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| 核心面板：订阅 / 节点 / 规则 / 每节点端口 / 进程选择器 | ✅ | ✅ | ✅ |
+| 内核下载（面板内）/ 启停 / 测速 | ✅ | ✅ | ✅（zip 自动解压） |
+| 终端代理接管 | ✅ | ✅ | 一行复制命令（自动接管后续版本） |
+| 系统代理接管 | ✅ gsettings | 🚧 后续版本 | 🚧 后续版本 |
+| TUN 全局代理 | ✅ | 🚧 计划中 | 🚧 计划中 |
+| 托盘 / 开机自启 / .deb | ✅ | 🚧 计划中 | 🚧 计划中 |
+
+macOS / Windows 上未就绪的功能在面板里置灰并标注替代方案（**每节点独立端口**和**终端代理**两个平台都能用）；「排查」页的检查项按平台自动精简，不会拿 Linux 的检查项在别的平台上出一排假红叉。
 
 ### 装成桌面应用
 
@@ -149,6 +165,8 @@ bash scripts/build-deb.sh && sudo apt install ./dist/singbox-router_*.deb
 
 ## 系统代理与 TUN
 
+> 这两项目前仅 Linux。macOS / Windows 上面板会把它们置灰，替代方案是**每节点独立端口**（把程序直接指向某个节点的端口）或**终端代理**。
+
 **系统代理**（gsettings，Cinnamon/GNOME/MATE/Xfce）：改之前原值备份到磁盘，内核意外退出自动还原，面板启动时检查残留备份自愈。`gsettings` 管不到的命令行程序，开「终端代理接管」一键挂 source 片段（新开的终端自动走代理，已开着的给你一行命令复制）。
 
 **TUN 全局代理**：让所有程序（含不认系统代理的）自动走代理。一次性授权（`setcap` + polkit 免密）之后启停都不再需要密码，内核以普通用户运行。三道启动前置检查把会导致断网的情况拦在启动前：
@@ -165,7 +183,7 @@ bash scripts/build-deb.sh && sudo apt install ./dist/singbox-router_*.deb
 
 ## 排查（doctor）：坏了能自己救
 
-面板第 5 个标签页，15 项检查一次跑完：Node / 内核版本 / 数据目录 / 端口占用 / 配置自检 / 规则集 / TUN 权限 / **TUN 残留** / 代理冲突 / pkexec 提权链 / 系统代理 / 终端代理 / 图形会话 / 桌面集成 / 内核运行态。**能修的直接给按钮**：下载内核、下载规则集、授权 TUN、清理残留、重启网络、装桌面集成、接管终端、应用配置 —— 原来要开终端跑脚本的事全变成一次点击。
+面板第 5 个标签页，Linux 上 15 项检查一次跑完（macOS / Windows 按平台自动精简，只留有意义的项）：Node / 内核版本 / 数据目录 / 端口占用 / 配置自检 / 规则集 / TUN 权限 / **TUN 残留** / 代理冲突 / pkexec 提权链 / 系统代理 / 终端代理 / 图形会话 / 桌面集成 / 内核运行态。**能修的直接给按钮**：下载内核、下载规则集、授权 TUN、清理残留、重启网络、装桌面集成、接管终端、应用配置 —— 原来要开终端跑脚本的事全变成一次点击。
 
 「复制报告」产出的文本**不含节点、订阅链接、密码、Clash secret**，可以直接贴到 issue 里求助。
 
@@ -197,7 +215,7 @@ bash scripts/build-deb.sh && sudo apt install ./dist/singbox-router_*.deb
 | PATCH | `/api/nodes/:id` | `{port?, enabled?, name?}` |
 | POST | `/api/rules` · `/api/rules/reorder` | 自定义规则（顺序即优先级） |
 | POST | `/api/core/start` · `stop` · `restart` · `apply` | 内核控制 |
-| GET | `/api/doctor` · POST `/api/doctor/fix` | 15 项体检 / 一键修 |
+| GET | `/api/doctor` · POST `/api/doctor/fix` | 体检（Linux 15 项，按平台精简） / 一键修 |
 | POST | `/api/core/download` · `/api/rulesets/update` | 面板内下载内核 / 规则集 |
 | POST | `/api/tun/authorize` · `/api/tun/recover` · `/api/network/restart` | 特权动作（pkexec） |
 | GET/POST | `/api/termproxy` | 终端代理接管 |
@@ -205,17 +223,27 @@ bash scripts/build-deb.sh && sudo apt install ./dist/singbox-router_*.deb
 
 ## 自检
 
-不需要内核，纯验证解析与配置生成：
+不需要内核，也不需要任何环境变量：
 
 ```bash
-npm test    # 77 项断言，含「直绑规则必须排在 clash_mode 之前」等分流核心不变量
+npm test              # 全部：单元 + 平台门控
+npm run test:unit     # 只跑解析与配置生成（83 项断言）
+npm run test:platform # 只跑多平台门控
 ```
+
+- **单元测试**含「直绑规则必须排在 clash_mode 之前」等分流核心不变量，以及
+  `tarFind` / `zipFind` 对**真实归档**的解析（夹具由 Python 的 zipfile / tarfile
+  生成，见 `scripts/fixtures/archives.mjs`）。
+- **平台门控测试**在子进程里改写 `process.platform`，把 Linux / macOS / Windows /
+  未知平台各跑一遍，断言 TUN、系统代理、终端代理、进程列表、归档格式、配置生成
+  里的平台分支都真的生效了。它验的是「门控对不对」，不是「那个平台上功能好不好用」
+  —— 后者仍然只能在真机上验。
 
 ### 已在本机实测通过
 
 于 Linux Mint 22.3 / Cinnamon / Node 22.22 / **sing-box 1.13.18**：
 
-- `npm test` 77/77 通过（proxy-utils 通路与自带解析器通路各跑一遍）；`sing-box check` 三种配置组合（纯代理 / TUN / 含直连节点）通过
+- `npm test` 全绿（83 项断言 + 4 个平台的门控）；`sing-box check` 三种配置组合（纯代理 / TUN / 含直连节点）通过
 - **每节点端口分流生效**：5 端口 5 出口 IP；**虚拟【直连】节点**端口出口为本机真实 ISP 地址（同时刻代理端口仍为机房 IP）
 - **端口绑定压过模式开关**（三种 clash 模式逐一实测，见上文表格）
 - **TUN 实测**：普通用户运行（setcap）、不给任何程序配代理全局流量与 DNS 正常、与每节点端口共存；前置检查在 v2rayN TUN 实际运行环境下验证
@@ -225,7 +253,7 @@ npm test    # 77 项断言，含「直绑规则必须排在 clash_mode 之前」
 
 ## 已知限制
 
-- **Linux 桌面专用**：系统代理走 gsettings（KDE / 纯 WM 用 `proxy-env.sh` 或 TUN），桌面集成基于 GTK / systemd。
+- **平台**：Linux 全功能（系统代理走 gsettings，KDE / 纯 WM 用 `proxy-env.sh` 或 TUN；桌面集成基于 GTK / systemd）。macOS / Windows 目前是核心面板：内核下载 / 启停、订阅 / 节点 / 规则 / 每节点端口、进程选择器、终端代理（macOS 自动接管 / Windows 复制命令）可用；系统代理接管、TUN、托盘在后续版本，面板里已置灰并标注替代方案（见上文平台矩阵）。
 - **TUN 需要一次性 sudo**（`setup-tun.sh`，或排查页一键授权），之后启停免密。纯代理模式完全不需要 root。
 - **默认不做自动分流**（设计取舍：按端口精确分流 + 自定义规则为主，自动分流是可选层）。见上文。
 - **IP 规则无正则**（sing-box 前缀树匹配，内核里没有跑正则的地方）；正则是 Go RE2，不支持前后向断言与反向引用 —— 两者都在保存时拦下并给出建议。

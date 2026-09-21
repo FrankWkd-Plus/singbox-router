@@ -4,11 +4,13 @@
 import { spawn, execFileSync } from 'node:child_process'
 import net from 'node:net'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import { ROOT, DATA_DIR, getState, settings } from './store.js'
 import { writeConfig, CONFIG_FILE, validate as validateConfig } from './config.js'
 import * as sysproxy from './sysproxy.js'
+import { CORE_BIN, IS_LINUX, IS_MAC, IS_WIN } from './platform.js'
 
 export const events = new EventEmitter()
 
@@ -56,16 +58,20 @@ export function findCore() {
   const s = settings()
   if (coreCache.key === (s.corePath || '')) return coreCache.value
 
+  // macOS 上 Homebrew（Apple Silicon）装在 /opt/homebrew，Intel 装在 /usr/local
   const candidates = [
     s.corePath,
-    path.join(ROOT, 'bin', 'sing-box'),
+    path.join(ROOT, 'bin', CORE_BIN),
     '/usr/local/bin/sing-box',
     '/usr/bin/sing-box',
-    path.join(process.env.HOME || '', '.local', 'bin', 'sing-box')
+    // 用 os.homedir() 而不是 process.env.HOME —— Windows 上后者常常是空的，
+    // 拼出来会变成一个相对路径
+    path.join(os.homedir(), '.local', 'bin', CORE_BIN),
+    IS_MAC ? path.join('/opt/homebrew/bin', CORE_BIN) : null
   ].filter(Boolean)
 
   for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (dir) candidates.push(path.join(dir, 'sing-box'))
+    if (dir) candidates.push(path.join(dir, CORE_BIN))
   }
 
   let found = null
@@ -101,6 +107,18 @@ let capCache = { key: null, value: null }
  * root 直接有；普通用户跑一次 scripts/setup-tun.sh 给二进制加 file capability 即可。
  */
 export function tunCapability() {
+  // CAP_NET_ADMIN / setcap / polkit 这套是 Linux 特有的授权机制
+  if (!IS_LINUX) {
+    return {
+      ok: false,
+      reason: 'platform',
+      // 替代方案只提每节点端口和终端代理 —— 系统代理接管同样只在 Linux 上可用，
+      // 在这里推它等于把人从一个坑引到另一个坑
+      hint:
+        'TUN 目前仅支持 Linux（macOS / Windows 支持开发中）。请到「设置」里关掉 TUN 全局代理，' +
+        '改用每节点独立端口（把程序指向某个节点的端口）或终端代理接管。'
+    }
+  }
   const core = findCore()
   if (!core) return { ok: false, reason: 'no-core', hint: '请先运行 bash scripts/get-core.sh 下载内核' }
   if (capCache.key === core) return capCache.value
@@ -129,6 +147,8 @@ export function tunCapability() {
 
 /** 其它正在做全局流量捕获的程序 —— 和我们的 TUN 同时开会导致路由错乱 */
 export function globalProxyConflicts() {
+  // Windows 没有 ps；macOS 的 ps 同样支持 -eo（POSIX），照常检查
+  if (IS_WIN) return []
   const found = new Map()
   try {
     const out = execFileSync('ps', ['-eo', 'pid,args'], { encoding: 'utf8', timeout: 4000 })
@@ -156,7 +176,7 @@ export function globalProxyConflicts() {
  * 那样会把别人正在工作的 TUN 误判成我们的残留。
  */
 export function staleTunState() {
-  if (proc) return []
+  if (proc || !IS_LINUX) return [] // 残留探测依赖 iproute2，非 Linux 没有这套机制也没有这套残留
   const s = settings()
   const name = s.tunInterface || 'sbr-tun'
   const ruleBase = Number(s.tunRuleIndex) || 9100
@@ -411,6 +431,10 @@ export async function start() {
   if (s.tunEnabled) {
     // TUN 已经全局捕获，再设系统代理是多余的一层，反而容易让人误判问题出在哪
     pushLog(`TUN 已启用（网卡 ${s.tunInterface || 'sbr-tun'}），跳过系统代理接管`, 'info')
+  } else if (s.autoSetSystemProxy && !IS_LINUX) {
+    // 非 Linux 的系统代理接管还没实现（见 platform.js 路线图）—— 这是已知的
+    // 平台限制而不是故障，用 warn 而不是 error，并告诉用户替代方案
+    pushLog('当前平台暂不支持系统代理自动接管（开发中）。替代：终端代理接管，或把程序指向节点的独立端口', 'warn')
   } else if (s.autoSetSystemProxy) {
     try {
       await sysproxy.apply()

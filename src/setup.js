@@ -18,6 +18,7 @@ import os from 'node:os'
 import { spawn, execFileSync } from 'node:child_process'
 import { ROOT, DATA_DIR, settings } from './store.js'
 import { clearCoreCache, findCore } from './core.js'
+import { CORE_BIN, IS_LINUX, IS_MAC, IS_WIN, PLATFORM_LABEL, RELEASE_OS } from './platform.js'
 
 /** GitHub 拉不到 latest 时用这个版本（>= 1.12，配置 schema 对得上） */
 const FALLBACK_VERSION = '1.12.4'
@@ -108,8 +109,12 @@ function cstr(buf) {
  *
  * 刻意不 spawn tar、也不解到磁盘：不建临时目录就不用事后清理，
  * 顺带避开"下载到一半的垃圾留在磁盘上"这种状态。
+ *
+ * 导出是为了让 scripts/selftest.mjs 拿真实归档当参照物直接验 —— 这两个解析器
+ * 决定「下载下来的内核能不能用」，而 zipFind 那条路（Windows）在 Linux 上根本
+ * 跑不到，只能靠夹具覆盖。
  */
-function tarFind(buf, match) {
+export function tarFind(buf, match) {
   let off = 0
   let longName = null
   while (off + 512 <= buf.length) {
@@ -145,6 +150,67 @@ function tarFind(buf, match) {
     }
 
     off = start + Math.ceil(size / 512) * 512
+  }
+  return null
+}
+
+// -------------------------------------------------------------- zip 读取
+
+/**
+ * 极简 zip 读取（Windows 的 sing-box release 是 .zip）。
+ * 和 tarFind 同样的取舍：不 spawn 解压工具、不落临时文件、只取一个文件。
+ *
+ * 结构：文件尾是 EOCD（定位中央目录）→ 中央目录逐项列出条目 →
+ * 命中的条目跳到它的本地头后面读数据。只支持 method 0（stored）和
+ * 8（deflate，zlib.inflateRawSync）；sing-box 的包用的就是这两种。
+ *
+ * 导出理由同 tarFind。
+ */
+export function zipFind(buf, match) {
+  // EOCD 签名 PK\x05\x06，从尾部往回找（结尾最多还有一段注释）
+  const tailStart = Math.max(0, buf.length - 65557)
+  let eocd = -1
+  for (let i = buf.length - 22; i >= tailStart; i--) {
+    if (buf[i] === 0x50 && buf[i + 1] === 0x4b && buf[i + 2] === 0x05 && buf[i + 3] === 0x06) {
+      eocd = i
+      break
+    }
+  }
+  if (eocd < 0) return null
+
+  const count = buf.readUInt16LE(eocd + 10)
+  const cdOffset = buf.readUInt32LE(eocd + 16)
+
+  let off = cdOffset
+  for (let i = 0; i < count; i++) {
+    if (off + 46 > buf.length) return null
+    if (buf.readUInt32LE(off) !== 0x02014b50) return null // 中央目录条目签名 PK\x01\x02
+
+    const method = buf.readUInt16LE(off + 10)
+    const compressedSize = buf.readUInt32LE(off + 20)
+    const nameLen = buf.readUInt16LE(off + 28)
+    const extraLen = buf.readUInt16LE(off + 30)
+    const commentLen = buf.readUInt16LE(off + 32)
+    const localOffset = buf.readUInt32LE(off + 42)
+    const name = buf.toString('utf8', off + 46, off + 46 + nameLen)
+
+    if (match(name)) {
+      // 本地头：签名 PK\x03\x04，之后 26 字节固定字段，再是它自己的名字和 extra
+      if (localOffset + 30 > buf.length) return null
+      if (buf.readUInt32LE(localOffset) !== 0x04034b50) return null
+      const lNameLen = buf.readUInt16LE(localOffset + 26)
+      const lExtraLen = buf.readUInt16LE(localOffset + 28)
+      const dataStart = localOffset + 30 + lNameLen + lExtraLen
+      const dataEnd = dataStart + compressedSize
+      if (dataEnd > buf.length) return null
+
+      const data = buf.subarray(dataStart, dataEnd)
+      if (method === 0) return data
+      if (method === 8) return zlib.inflateRawSync(data)
+      return null // 不认识的压缩方式（加密位等其他标志同理，宁可失败也不猜）
+    }
+
+    off += 46 + nameLen + extraLen + commentLen
   }
   return null
 }
@@ -195,16 +261,43 @@ async function latestVersion(mirror, timeout) {
 }
 
 /**
+ * 解出来的文件得像当前平台的可执行文件 —— 挡住错误页伪装成二进制
+ * （和 ruleset 那边校验 .srs 魔数同一个道理）。按平台认魔数：
+ *   ELF:      7f 45 4c 46
+ *   Mach-O:   cf fa ed fe（64 位 LE）/ ce fa ed fe（32 位）/ ca fe ba be（胖包）
+ *   Windows:  4d 5a（MZ）
+ *
+ * 导出理由同 tarFind。
+ */
+export function looksLikeExecutable(bin) {
+  if (bin.length < 4) return false
+  if (IS_LINUX) return bin[0] === 0x7f && bin[1] === 0x45 && bin[2] === 0x4c && bin[3] === 0x46
+  if (IS_MAC) {
+    return (
+      (bin[0] === 0xcf && bin[1] === 0xfa && bin[2] === 0xed && bin[3] === 0xfe) || // MH_MAGIC_64
+      (bin[0] === 0xce && bin[1] === 0xfa && bin[2] === 0xed && bin[3] === 0xfe) || // MH_MAGIC
+      (bin[0] === 0xca && bin[1] === 0xfe && bin[2] === 0xba && bin[3] === 0xbe) // FAT
+    )
+  }
+  return bin[0] === 0x4d && bin[1] === 0x5a
+}
+
+/**
  * 下载并安装 sing-box 内核（原 scripts/get-core.sh）。
  *
  * opts: { version, mirror, dir, timeout }
  */
 export async function downloadCore(opts = {}) {
-  if (process.platform !== 'linux') {
-    throw new Error(`只支持 Linux，当前是 ${process.platform}。请自己装好 sing-box 后在设置里填内核路径。`)
+  const osName = RELEASE_OS
+  if (!osName) {
+    throw new Error(`暂不支持在 ${PLATFORM_LABEL} 上自动下载内核。请自己装好 sing-box 后在设置里填内核路径。`)
   }
   const arch = ARCH_MAP[process.arch]
   if (!arch) throw new Error(`不认识的 CPU 架构 ${process.arch}，请自己装 sing-box 后在设置里填路径`)
+
+  // Windows 的 release 资产是 .zip，里面是可执行文件直接躺着；别的平台是 .tar.gz
+  const isZip = IS_WIN
+  const exeName = CORE_BIN
 
   const mirror = pickMirror(opts.mirror)
   const timeout = Number(opts.timeout) || 180000
@@ -233,36 +326,42 @@ export async function downloadCore(opts = {}) {
   }
 
   // ---- 下载 ----
-  const name = `sing-box-${version}-linux-${arch}`
+  const name = `sing-box-${version}-${osName}-${arch}`
   const url = mirrored(
-    `https://github.com/SagerNet/sing-box/releases/download/v${version}/${name}.tar.gz`,
+    isZip
+      ? `https://github.com/SagerNet/sing-box/releases/download/v${version}/${name}.zip`
+      : `https://github.com/SagerNet/sing-box/releases/download/v${version}/${name}.tar.gz`,
     mirror
   )
   steps.push(`下载 ${url}`)
-  const tgz = await fetchBuffer(url, timeout, '下载内核')
-  if (tgz.length < 1024 * 1024) {
-    throw new Error(`下载到的文件只有 ${tgz.length} 字节，不像是内核包（可能是错误页或被拦截）`)
+  const payload = await fetchBuffer(url, timeout, '下载内核')
+  if (payload.length < 1024 * 1024) {
+    throw new Error(`下载到的文件只有 ${payload.length} 字节，不像是内核包（可能是错误页或被拦截）`)
   }
 
   // ---- 解包 ----
-  let tar
-  try {
-    tar = zlib.gunzipSync(tgz)
-  } catch {
-    throw new Error(`下载到的不是 .tar.gz（${tgz.length} 字节，可能是错误页或被拦截）`)
-  }
-  const bin = tarFind(tar, (n) => path.basename(n) === 'sing-box')
-  if (!bin) throw new Error('压缩包里没找到 sing-box 可执行文件')
-  // ELF 魔数：和 ruleset 那边校验 .srs 魔数同一个道理，挡住错误页伪装成二进制
-  if (!(bin.length > 4 && bin[0] === 0x7f && bin[1] === 0x45 && bin[2] === 0x4c && bin[3] === 0x46)) {
-    throw new Error(`解出来的不是 Linux 可执行文件（${bin.length} 字节）`)
+  const bin = isZip
+    ? zipFind(payload, (n) => path.basename(n) === exeName)
+    : (() => {
+        let tar
+        try {
+          tar = zlib.gunzipSync(payload)
+        } catch {
+          throw new Error(`下载到的不是 .tar.gz（${payload.length} 字节，可能是错误页或被拦截）`)
+        }
+        return tarFind(tar, (n) => path.basename(n) === exeName)
+      })()
+  if (!bin) throw new Error(`压缩包里没找到 ${exeName} 可执行文件`)
+  // 魔数：和 ruleset 那边校验 .srs 魔数同一个道理，挡住错误页伪装成二进制
+  if (!looksLikeExecutable(bin)) {
+    throw new Error(`解出来的不是 ${PLATFORM_LABEL} 可执行文件（${bin.length} 字节）`)
   }
   steps.push(`解出可执行文件 ${(bin.length / 1048576).toFixed(1)} MB`)
 
   // ---- 落盘 ----
   const dir = opts.dir ? path.resolve(opts.dir) : coreInstallDir()
   fs.mkdirSync(dir, { recursive: true })
-  const dest = path.join(dir, 'sing-box')
+  const dest = path.join(dir, exeName)
   const tmp = dest + '.download'
   fs.writeFileSync(tmp, bin, { mode: 0o755 })
   fs.chmodSync(tmp, 0o755)
@@ -277,11 +376,19 @@ export async function downloadCore(opts = {}) {
   try {
     versionLine = execFileSync(dest, ['version'], { encoding: 'utf8', timeout: 8000 }).trim().split('\n')[0]
   } catch (e) {
-    throw new Error(`装好了但跑不起来（${dest}）：${e.message}`)
+    // macOS 上从浏览器下载来的二进制会带 quarantine 扩展属性，内核被 Gatekeeper
+    // 拦下时 execFileSync 报的是权限不足，光看报错猜不到原因，所以直接给出解法
+    const hint = IS_MAC
+      ? `\nmacOS 若提示权限不足，多半是 Gatekeeper 隔离标记，执行一次：xattr -d com.apple.quarantine "${dest}"`
+      : ''
+    throw new Error(`装好了但跑不起来（${dest}）：${e.message}${hint}`)
   }
 
-  // capability 是绑在 inode 上的，覆盖内核等于把之前的 setcap 冲掉了
-  const capLost = fs.existsSync(POLKIT_RULE)
+  // capability 绑在 inode 上，覆盖内核等于把之前的 setcap 冲掉了（这套只有 Linux 有）。
+  // 用 polkitRuleStatus() 而不是直接 existsSync(POLKIT_RULE)：polkit 121+ 的规则目录是
+  // root:polkitd 0700，普通用户 stat 会 EACCES，existsSync 照样返回 false —— 那会把
+  // "授权过、但内核刚被覆盖" 误判成 "没授权过"，于是不提示重新授权，TUN 突然报权限不足。
+  const capLost = IS_LINUX && polkitRuleStatus().present
 
   return {
     ok: true,
@@ -551,6 +658,9 @@ function writePolkitMarker(user) {
  * opts.tty：在终端里跑，让 pkexec/sudo 直接在当前终端要密码。
  */
 export async function authorizeTun(opts = {}) {
+  if (!IS_LINUX) {
+    return { ok: false, reason: 'platform', error: 'TUN 授权（setcap + polkit）目前仅支持 Linux。' }
+  }
   const core = findCore()
   if (!core) {
     return { ok: false, reason: 'no-core', error: '还没有内核。先在「引导 / 问题排查」里点「下载内核」。' }
@@ -569,6 +679,9 @@ export async function authorizeTun(opts = {}) {
  * 内核被 SIGKILL 或机器硬崩之后，残留路由会指向已消失的网卡 —— 那是整机断网。
  */
 export async function recoverTun(opts = {}) {
+  if (!IS_LINUX) {
+    return { ok: false, reason: 'platform', error: 'TUN 急救（清理策略路由）目前仅支持 Linux。' }
+  }
   // 默认值必须来自设置，不能写死：用户改过网卡名/表索引的话，写死的那套清不掉他的残留
   let s = {}
   try {
@@ -587,6 +700,9 @@ export async function recoverTun(opts = {}) {
 
 /** 重启网络服务 —— 急救之后网关还是不通时的第二板斧 */
 export async function restartNetwork(opts = {}) {
+  if (!IS_LINUX) {
+    return { ok: false, reason: 'platform', error: '重启网络服务目前仅支持 Linux。' }
+  }
   return runHelper(['restart-network'], 120000, opts)
 }
 
@@ -598,9 +714,20 @@ export function packagedInstall() {
 }
 
 export function desktopIntegration() {
+  if (!IS_LINUX) {
+    return {
+      supported: false,
+      packaged: false,
+      userUnit: false,
+      userAutostart: false,
+      systemUnit: false,
+      logFile: DESKTOP_LOG
+    }
+  }
   const unit = path.join(os.homedir(), '.config', 'systemd', 'user', 'singbox-router.service')
   const autostart = path.join(os.homedir(), '.config', 'autostart', 'singbox-router-tray.desktop')
   return {
+    supported: true,
     packaged: packagedInstall(),
     userUnit: fs.existsSync(unit),
     userAutostart: fs.existsSync(autostart),
@@ -617,6 +744,16 @@ export function desktopIntegration() {
  * 服务重启完前端再来读。同步等它结束是不可能的：等不到自己被杀。
  */
 export function runDesktopScript(which_) {
+  if (!IS_LINUX) {
+    // 和 authorizeTun / recoverTun / restartNetwork 一个形状：平台限制不是故障，
+    // 不抛异常，让调用方（doctor 的一键修）能把话说清楚
+    return {
+      ok: false,
+      reason: 'platform',
+      error:
+        '桌面集成（托盘 + systemd + 开始菜单）目前仅支持 Linux。macOS / Windows 上直接 node server.js，用浏览器开面板即可。'
+    }
+  }
   const file = which_ === 'uninstall' ? 'uninstall-app.sh' : 'install-app.sh'
   const script = path.join(ROOT, 'scripts', file)
   if (!fs.existsSync(script)) throw new Error(`找不到 ${script}`)

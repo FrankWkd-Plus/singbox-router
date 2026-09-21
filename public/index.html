@@ -242,6 +242,7 @@
             开启后所有程序都走代理，包括<b>不认系统代理的 Telegram、CLI 工具</b>。
             需要内核具备 <code>CAP_NET_ADMIN</code>：执行一次 <code>bash scripts/setup-tun.sh</code>，之后启动免密码。
           </p>
+          <!-- 平台限制的说明由 renderTunStatus() 从后端 capability.hint 渲染，不在这里写死 -->
           <div id="tun-status" class="tun-status"></div>
           <label class="check"><input id="set-tunEnabled" type="checkbox" /> 启用 TUN 全局代理</label>
           <label class="check"><input id="set-tunStrictRoute" type="checkbox" /> 严格路由（strict_route，防止流量绕过）</label>
@@ -273,6 +274,11 @@
 
         <div class="card">
           <h3>系统代理</h3>
+          <p class="hint" id="sysproxy-platform-note" hidden>
+            🚧 系统代理自动接管目前仅支持 Linux（gsettings）—— macOS / Windows 版开发中。
+            替代方案：<b>每节点独立端口</b>或下面的<b>终端代理</b>。
+            下面这个开关开着也不会生效（内核启动时会跳过并写一条日志），可以关掉。
+          </p>
           <label class="check"><input id="set-autoSetSystemProxy" type="checkbox" /> 内核启动时自动接管，停止时自动还原</label>
           <label>绕过列表（逗号或换行分隔）<textarea id="set-bypassList" rows="3"></textarea></label>
           <p class="hint" id="env-hint"></p>

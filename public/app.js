@@ -8,6 +8,14 @@ let nodeFilter = ''
 /** 正在编辑的规则 id；null 表示处于「添加」模式 */
 let editingRuleId = null
 
+/**
+ * 是否在 Linux 上（TUN / 系统代理这些 Linux 特有功能的门控开关）。
+ * /api/state 的 platform 没来之前按 linux 算 —— 后端没这个字段时它本来就是 Linux。
+ */
+function isLinux() {
+  return (state.platform || 'linux') === 'linux'
+}
+
 // ------------------------------------------------------------------- 工具
 
 async function api(pathname, opts = {}) {
@@ -92,10 +100,22 @@ function renderStatus() {
   pill.className = 'pill ' + (st.running ? 'on' : 'off')
 
   const sp = $('#sysproxy-pill')
-  const managed = st.sysproxy && st.sysproxy.managed
-  sp.textContent = managed ? `系统代理：已接管 :${st.sysproxy.port}` : '系统代理：未接管'
-  sp.className = 'pill ' + (managed ? 'on' : 'ghost')
-  $('#btn-sysproxy').textContent = managed ? '还原系统代理' : '接管系统代理'
+  const btnSys = $('#btn-sysproxy')
+  if (!isLinux()) {
+    // gsettings 那套只有 Linux 有；macOS networksetup / Windows 注册表是后续版本
+    sp.textContent = '系统代理：此平台开发中'
+    sp.className = 'pill ghost'
+    sp.title = '系统代理自动接管目前仅支持 Linux。替代：每节点独立端口，或「终端代理」。'
+    btnSys.disabled = true
+    btnSys.textContent = '接管系统代理'
+  } else {
+    sp.title = ''
+    btnSys.disabled = false
+    const managed = st.sysproxy && st.sysproxy.managed
+    sp.textContent = managed ? `系统代理：已接管 :${st.sysproxy.port}` : '系统代理：未接管'
+    sp.className = 'pill ' + (managed ? 'on' : 'ghost')
+    btnSys.textContent = managed ? '还原系统代理' : '接管系统代理'
+  }
 
   // TUN 状态：开着但没权限/有冲突时要显眼，否则用户会一直纳闷为什么 TG 还是不通
   const tun = st.tun
@@ -106,10 +126,18 @@ function renderStatus() {
     tunPill.hidden = false
     const blocked = !tun.capability.ok || (tun.conflicts || []).length || (tun.stale || []).length
     // 三态要分清：没跑起来时只是「就绪」，别让人以为已经在生效
-    tunPill.textContent = blocked ? 'TUN 未就绪' : st.running ? `TUN 生效 · ${tun.interface}` : 'TUN 就绪'
+    tunPill.textContent = blocked
+      ? tun.capability.reason === 'platform'
+        ? 'TUN 仅支持 Linux'
+        : 'TUN 未就绪'
+      : st.running
+        ? `TUN 生效 · ${tun.interface}`
+        : 'TUN 就绪'
     tunPill.className = 'pill ' + (blocked ? 'off' : st.running ? 'on' : 'warn')
     tunPill.title = blocked
-      ? '前置条件未满足，见「设置 → TUN 全局代理」'
+      ? tun.capability.reason === 'platform'
+        ? 'TUN 目前仅支持 Linux，macOS / Windows 版开发中 —— 请到设置里关掉 TUN，改用每节点端口或终端代理'
+        : '前置条件未满足，见「设置 → TUN 全局代理」'
       : st.running
         ? `TUN 正在工作，网卡 ${tun.interface}`
         : '配置已开启，但内核未运行 —— 点「启动」后才会生效'
@@ -610,10 +638,31 @@ function renderSettings() {
   }
   $('#set-bypassList').value = (s.bypassList || []).join('\n')
 
+  // ---- 平台门控：TUN / 系统代理是 Linux 特有功能，别的平台上禁用并说明 ----
+  // （每次渲染都重设，面板从旧后端换到新后端时也能正确恢复）
+  //
+  // 只禁「在别的平台上没有意义」的细项和急救按钮。两个总开关（set-tunEnabled /
+  // set-autoSetSystemProxy）**不禁**：它们可能是从 Linux 那边带过来的状态，禁掉用户
+  // 就没法关，而 TUN 开着时内核会以「TUN 仅支持 Linux，去设置里关掉」拒绝启动 ——
+  // 那就成了一个关不掉的死循环。平台说明由 renderTunStatus() / 上面的文案给出。
+  const linux = isLinux()
+  const sysNote = $('#sysproxy-platform-note')
+  if (sysNote) sysNote.hidden = linux
+  for (const id of [
+    'set-tunStrictRoute',
+    'set-tunInterface',
+    'set-tunAddress',
+    'set-tunMTU',
+    'set-tunStack',
+    'btn-tun-recover'
+  ]) {
+    const x = $('#' + id)
+    if (x) x.disabled = !linux
+  }
+
   const envFile = state.status && state.status.sysproxy && state.status.sysproxy.envFile
-  $('#env-hint').textContent = envFile
-    ? `gsettings 只影响图形程序。终端里请执行： source ${envFile}`
-    : ''
+  $('#env-hint').textContent =
+    envFile && linux ? `gsettings 只影响图形程序。终端里请执行： source ${envFile}` : ''
 
   renderTunStatus()
   renderRuleSets()
@@ -666,17 +715,23 @@ function renderTermProxy() {
   }
 
   const rows = []
-  for (const s of t.shells || []) {
-    if (s.hooked) rows.push(el('div', { class: 'tun-ok', text: `✅ ${s.shell} 已接管（${s.rc}）` }))
-    else if (s.dangling) rows.push(el('div', { class: 'tun-bad', text: `❌ ${s.shell} 的接管片段残缺（${s.rc}），重新接管可修复` }))
-    else if (s.exists) rows.push(el('div', { class: 'hint', text: `· ${s.shell} 未接管（${s.rc}）` }))
+  if (t.supported === false) {
+    // Windows：没有 rc 接管这回事（后续版本做 PowerShell $PROFILE）
+    rows.push(el('div', { class: 'hint', text: 'ℹ️ ' + (t.note || '此平台暂不支持终端代理自动接管') }))
+  } else {
+    for (const s of t.shells || []) {
+      if (s.hooked) rows.push(el('div', { class: 'tun-ok', text: `✅ ${s.shell} 已接管（${s.rc}）` }))
+      else if (s.dangling) rows.push(el('div', { class: 'tun-bad', text: `❌ ${s.shell} 的接管片段残缺（${s.rc}），重新接管可修复` }))
+      else if (s.exists) rows.push(el('div', { class: 'hint', text: `· ${s.shell} 未接管（${s.rc}）` }))
+    }
+    if (!rows.length) rows.push(el('div', { class: 'hint', text: '没找到 shell 配置文件（新装系统？开个终端让它生成后再来）' }))
   }
-  if (!rows.length) rows.push(el('div', { class: 'hint', text: '没找到 shell 配置文件（新装系统？开个终端让它生成后再来）' }))
   box.replaceChildren(...rows)
 
   // 接管状态变了，按钮文字要跟着变
   const btn = $('#btn-termproxy')
   if (btn) {
+    btn.disabled = t.supported === false
     btn.textContent = t.managed ? '取消终端代理接管' : '接管终端代理'
     btn.classList.toggle('primary', !t.managed)
   }
@@ -697,7 +752,10 @@ function renderTunStatus() {
   rows.push(
     t.capability.ok
       ? el('div', { class: 'tun-ok', text: `✅ 内核已具备 CAP_NET_ADMIN（来源：${t.capability.via}）` })
-      : el('div', { class: 'tun-bad', text: '❌ ' + t.capability.hint })
+      : t.capability.reason === 'platform'
+        ? // 平台限制不是故障：灰色提示而不是红叉，避免 macOS / Windows 用户以为环境坏了
+          el('div', { class: 'hint', text: 'ℹ️ ' + t.capability.hint })
+        : el('div', { class: 'tun-bad', text: '❌ ' + t.capability.hint })
   )
   for (const c of t.conflicts || []) {
     rows.push(el('div', { class: 'tun-bad', text: `⚠ 冲突：${c.name} 正在运行（${c.how}），需先退出` }))
@@ -796,7 +854,7 @@ function renderDoctor() {
       ['数据目录', e.dataDir],
       ['程序目录', e.appDir],
       ['Node.js', e.node],
-      ['系统', `${e.platform} / ${e.arch}`],
+      ['系统', `${state.platformLabel ? state.platformLabel + ' · ' : ''}${e.platform} / ${e.arch}`],
       ['桌面', e.desktop],
       ['运行用户', e.root ? `${e.user}（root ⚠）` : e.user]
     ]

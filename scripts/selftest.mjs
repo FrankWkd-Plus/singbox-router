@@ -1,7 +1,11 @@
 /**
  * 自检脚本 —— 不需要 sing-box 内核，纯验证解析与配置生成。
  *
- *   SBR_DATA_DIR=/tmp/sbr-selftest node scripts/selftest.mjs
+ *   node scripts/selftest.mjs
+ *
+ * 直接跑就行：没有 SBR_DATA_DIR 时会自己建一个临时目录并重开一次自己
+ * （见下面那段）。原来要求调用方写成 `SBR_DATA_DIR=/tmp/xxx node ...`，
+ * 那是 shell 语法 —— Windows 的 cmd.exe 不认，`/tmp` 在那儿也不存在。
  *
  * 分两层：
  *   单元测试  直接测自带解析器（parseYaml / parseUri / clashToOutbound），结果确定
@@ -9,19 +13,36 @@
  */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import zlib from 'node:zlib'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { parseYaml } from '../src/yaml.js'
 import { parseUri, clashToOutbound, importText, loadProxyUtils } from '../src/parse.js'
 import * as store from '../src/store.js'
 import { buildConfig, inboundTag, outboundFor } from '../src/config.js'
 import { validateRule, toRouteRules, referencedNodeIds } from '../src/rules.js'
+import { IS_LINUX } from '../src/platform.js'
+import { tarFind, zipFind } from '../src/setup.js'
+import { ZIP_BIN, TGZ_BIN, ELF_BIN, MZ_BIN, LICENSE_BIN } from './fixtures/archives.mjs'
 // 导出与二维码是纯前端模块，但不依赖 DOM，可以直接在 node 里测
 import { nodeToUri, nodesToUris, toSubscription } from '../public/export.js'
 import { encode as qrEncode, toSvg } from '../public/qrcode.js'
 
+// store.js 在 import 时就读 SBR_DATA_DIR，所以这里改不了、也等不到下面 —— 只能
+// 重开一个进程。用来隔离真实数据目录：绝不能把用户正在用的状态当成测试的草稿纸。
 if (!process.env.SBR_DATA_DIR) {
-  console.error('请设置 SBR_DATA_DIR 指向一个临时目录，避免覆盖真实状态。')
-  process.exit(2)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sbr-selftest-'))
+  const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
+    env: { ...process.env, SBR_DATA_DIR: dir },
+    stdio: 'inherit'
+  })
+  if (r.error) {
+    console.error('无法启动自检子进程：' + r.error.message)
+    process.exit(2)
+  }
+  process.exit(r.status ?? 1)
 }
 
 // 每次从干净状态开始：上一轮（尤其是失败中断的那轮）可能把改过的设置落了盘，
@@ -739,6 +760,8 @@ test('开启后生成正确的 tun 入站', () => {
 })
 
 test('★ TUN 用非默认路由表索引，避免和 v2rayN 等客户端相撞', () => {
+  // iproute2 字段只在 Linux 上生成（其他平台的 sing-box 不认），断言同样只在 Linux 上做
+  if (!IS_LINUX) return
   const tun = buildConfig().inbounds.find((i) => i.type === 'tun')
   assert.equal(tun.iproute2_table_index, 2023, 'sing-box 默认是 2022，必须错开')
   assert.equal(tun.iproute2_rule_index, 9100, 'sing-box 默认是 9000，必须错开')
@@ -1131,6 +1154,57 @@ test('SVG 输出可直接渲染', () => {
   // 尺寸 = (模块数 + 静默区*2) * scale
   const size = qrEncode('vless://uuid@a.example.com:443#节点', { level: 'M' }).length
   assert.match(svg, new RegExp(`width="${(size + 8) * 4}"`))
+})
+
+// ------------------------------------------------- 归档解析（内核下载用）
+//
+// tarFind / zipFind 决定「下载下来的内核能不能用」，可 zipFind 那条路只有
+// Windows 会走 —— 在 Linux 上永远跑不到。夹具是 Python 的 zipfile / tarfile
+// 产出的真实归档（见 scripts/fixtures/archives.mjs），不是自己拼的，
+// 所以这里比的是「独立实现产出的字节」，解析错了必然对不上。
+
+test('tarFind：从真实 .tar.gz 的子目录里取出可执行文件', () => {
+  const bin = tarFind(zlib.gunzipSync(TGZ_BIN), (n) => path.basename(n) === 'sing-box')
+  assert.ok(bin, '应找到 sing-box')
+  assert.deepEqual(Buffer.from(bin), ELF_BIN, '解出来的内容必须与原文一字不差')
+})
+
+test('tarFind：目录项不会被当成文件返回', () => {
+  const tar = zlib.gunzipSync(TGZ_BIN)
+  // 名字能对上目录项，靠 type 门（DIRTYPE '5'）挡住
+  assert.equal(tarFind(tar, (n) => path.basename(n) === 'sing-box-1.12.0-linux-amd64'), null)
+  assert.equal(tarFind(tar, () => false), null, '没有匹配项时应返回 null')
+  // 包里确实有别的文件，别被前一项的 null 骗了
+  const lic = tarFind(tar, (n) => path.basename(n) === 'LICENSE')
+  assert.deepEqual(Buffer.from(lic), LICENSE_BIN)
+})
+
+test('zipFind：从真实 .zip 里取出 deflate 压缩的可执行文件', () => {
+  const bin = zipFind(ZIP_BIN, (n) => path.basename(n) === 'sing-box.exe')
+  assert.ok(bin, '应找到 sing-box.exe')
+  assert.deepEqual(Buffer.from(bin), MZ_BIN, 'deflate 解出来的内容必须与原文一字不差')
+})
+
+test('zipFind：stored（method 0）条目也能读', () => {
+  const lic = zipFind(ZIP_BIN, (n) => path.basename(n) === 'LICENSE')
+  assert.ok(lic, '应找到 LICENSE')
+  // stored 不解压，解出来就该是原文；deflate 那条分支由可执行文件那条断言覆盖
+  assert.deepEqual(Buffer.from(lic), LICENSE_BIN)
+})
+
+test('zipFind：EOCD 后面跟着归档注释也能找到', () => {
+  // 夹具带 comment，签名必须从尾部往回越过它才找得到
+  assert.ok(ZIP_BIN.includes(Buffer.from('built by goreleaser')), '夹具应带归档注释')
+  assert.ok(zipFind(ZIP_BIN, (n) => n === 'sing-box-1.12.0-windows-amd64/README.md'), '带注释的包也要能解析')
+  assert.equal(zipFind(ZIP_BIN, () => false), null, '没有匹配项时应返回 null')
+  assert.equal(zipFind(Buffer.from('not a zip at all'), () => true), null, '不是 zip 时应返回 null 而不是乱读')
+})
+
+test('zipFind：数据被截断时返回 null，不抛异常', () => {
+  // 下载到一半的包会走这里：宁可报「没找到可执行文件」，也不该崩在越界读上
+  const cut = ZIP_BIN.subarray(0, Math.floor(ZIP_BIN.length / 2))
+  assert.doesNotThrow(() => zipFind(cut, (n) => path.basename(n) === 'sing-box.exe'))
+  assert.equal(zipFind(cut, (n) => path.basename(n) === 'sing-box.exe'), null)
 })
 
 // ------------------------------------------------------------------- 汇总

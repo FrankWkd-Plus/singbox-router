@@ -27,6 +27,7 @@ import path from 'node:path'
 import { getState, DATA_DIR } from './store.js'
 import { toRouteRules, referencedNodeIds, RULE_TARGETS, describeRule } from './rules.js'
 import { buildRuleSets, effectiveSource, status as rulesetStatus } from './ruleset.js'
+import { IS_LINUX } from './platform.js'
 
 export const CONFIG_FILE = path.join(DATA_DIR, 'config.json')
 
@@ -79,9 +80,15 @@ export function buildConfig() {
       auto_route: true,
       strict_route: s.tunStrictRoute !== false,
       stack: s.tunStack || 'mixed',
-      // 用非默认索引，避免和其它 sing-box 客户端（v2rayN 用默认 2022/9000）抢同一张表
-      iproute2_table_index: Number(s.tunTableIndex) || 2023,
-      iproute2_rule_index: Number(s.tunRuleIndex) || 9100
+      // 用非默认索引，避免和其它 sing-box 客户端（v2rayN 用默认 2022/9000）抢同一张表。
+      // iproute2 是 Linux 的路由机制，这两个字段只在 Linux 上写 —— 其他平台
+      // 的 sing-box 用各自的默认路由方式，写上反而可能因不认识字段起不来
+      ...(IS_LINUX
+        ? {
+            iproute2_table_index: Number(s.tunTableIndex) || 2023,
+            iproute2_rule_index: Number(s.tunRuleIndex) || 9100
+          }
+        : {})
     })
   }
 

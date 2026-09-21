@@ -24,6 +24,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DATA_DIR, settings, DEFAULT_BYPASS } from './store.js'
+import { IS_WIN } from './platform.js'
 
 /** 给 bash / zsh 用的片段 */
 export const ENV_SH = path.join(DATA_DIR, 'proxy-env.sh')
@@ -166,10 +167,15 @@ sbr_proxy_status() {
 
 # 端口上有没有人在听。内核没跑就别设变量 ——
 # 那会让每条 curl / apt / git 变成「连接被拒绝」，比没有代理更难排查。
-# 没有 ss 命令时不猜，直接当作可用。
+# ss 是 Linux 的；macOS 没有，用自带的 nc 探测。两个都没有时不猜，当作可用。
 sbr_proxy_alive() {
-  command -v ss >/dev/null 2>&1 || return 0
-  ss -ltn "sport = :$SBR_PROXY_PORT" 2>/dev/null | grep -q LISTEN
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn "sport = :$SBR_PROXY_PORT" 2>/dev/null | grep -q LISTEN
+  elif command -v nc >/dev/null 2>&1; then
+    nc -z "$SBR_PROXY_HOST" "$SBR_PROXY_PORT" 2>/dev/null
+  else
+    return 0
+  fi
 }
 
 alias proxyon=sbr_proxy_on
@@ -223,10 +229,14 @@ function sbr_proxy_status
 end
 
 function sbr_proxy_alive
-    if not command -q ss
+    # ss 是 Linux 的；macOS 没有，用自带的 nc 探测。两个都没有时不猜，当作可用。
+    if command -q ss
+        ss -ltn "sport = :$SBR_PROXY_PORT" 2>/dev/null | grep -q LISTEN
+    else if command -q nc
+        nc -z "$SBR_PROXY_HOST" "$SBR_PROXY_PORT" 2>/dev/null
+    else
         return 0
     end
-    ss -ltn "sport = :$SBR_PROXY_PORT" 2>/dev/null | grep -q LISTEN
 end
 
 alias proxyon 'sbr_proxy_on'
@@ -329,6 +339,11 @@ function pickTargets(only) {
 
 /** 已开着的终端要粘的那一行（source 之后显式调函数：别名在同一行里还没生效） */
 export function sourceLine(shell = loginShell()) {
+  if (IS_WIN) {
+    // PowerShell 没有 rc 接管这回事（后续版本做 $PROFILE），先给一行能直接用的
+    const { host, port } = proxyValues()
+    return `$env:HTTP_PROXY="http://${host}:${port}"; $env:HTTPS_PROXY="http://${host}:${port}"; $env:ALL_PROXY="socks5://$env:HTTP_PROXY"`
+  }
   return shell === 'fish'
     ? `source ${ENV_FISH}; and sbr_proxy_on`
     : `source ${ENV_SH} && sbr_proxy_on`
@@ -347,6 +362,25 @@ function snippetFresh() {
  */
 export function state() {
   const { host, port, noProxy } = proxyValues()
+
+  // Windows 没有 bash/zsh/fish 这套 rc 接管（后续版本做 PowerShell $PROFILE）。
+  // 「复制命令」按钮仍给一行可用的 $env 设置，见 sourceLine()。
+  if (IS_WIN) {
+    return {
+      supported: false,
+      managed: false,
+      host,
+      port,
+      noProxy,
+      shells: [],
+      loginShell: 'powershell',
+      sourceLine: sourceLine(),
+      snippetFresh: false,
+      since: null,
+      note: 'Windows 终端（PowerShell）的自动接管在后续版本提供；现在可以用「复制命令」按钮拿一行手动设置。'
+    }
+  }
+
   const shells = candidates().map((c) => {
     const text = readFileOr(c.rc)
     return {
@@ -359,6 +393,7 @@ export function state() {
   })
   const rec = readRecord()
   return {
+    supported: true,
     managed: shells.some((x) => x.hooked),
     host,
     port,
@@ -378,6 +413,9 @@ export function state() {
  * @param {{shells?: string[]}} opts 只想挂某几个 shell 时传，默认自动挑
  */
 export function apply(opts = {}) {
+  if (IS_WIN) {
+    throw new Error('Windows 终端（PowerShell）的自动接管在后续版本提供。先用「复制命令」按钮拿一行手动设置。')
+  }
   writeSnippets()
 
   const applied = []

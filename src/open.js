@@ -1,32 +1,44 @@
 /**
  * 打开本机文件管理器 —— 给面板上的【打开配置文件夹】按钮用。
  *
- * 两个现实问题：
+ * 两个现实问题（都是 Linux 才有的，macOS 的 open / Windows 的 explorer 系统自带）：
  *
  * 1. 面板服务是 systemd --user 起的，不保证继承 DISPLAY / DBUS_SESSION_BUS_ADDRESS。
  *    缺了这些，xdg-open 会静默什么都不做。所以先检查环境，缺了就明确报错并把路径回给前端，
  *    让用户至少能复制路径 —— 比点一下没反应好得多。
- * 2. xdg-open 在不同桌面上成功率参差。挨个试：xdg-open → gio → 各家文件管理器
- *    （Mint/Cinnamon 是 nemo，所以它排在 nautilus 前面）。
+ * 2. xdg-open 在不同桌面上成功率参差，所以按 OPENERS 挨个试。
  *
  * 只打开写死的数据目录，不接受任何外部传入的路径。
  */
 import fs from 'node:fs'
 import { spawn } from 'node:child_process'
+import { IS_LINUX, IS_MAC, IS_WIN, OPENER } from './platform.js'
 
-const OPENERS = [
-  ['xdg-open', []],
-  ['gio', ['open']],
-  ['nemo', []],
-  ['nautilus', []],
-  ['thunar', []],
-  ['dolphin', []],
-  ['caja', []],
-  ['pcmanfm', []]
-]
+/**
+ * 候选命令。macOS / Windows 各有一个系统自带的（就是 platform.js 里的 OPENER，
+ * 体检报告里也用同一个名字，两处必须是同一个 —— 所以从那里取，不在这儿重写一遍）。
+ * 其余平台（Linux 和 *BSD）面对的是一个未知的桌面环境，只有一个命令赌不中，得挨个试。
+ *
+ * 「先 open 再 xdg-open」这种跨平台混排是不行的：Debian 系的 xdg-utils 里
+ * 也有一个 /usr/bin/open，在 Linux 上会先撞上它，行为未必是打开文件管理器。
+ */
+const OPENERS =
+  IS_WIN || IS_MAC
+    ? [[OPENER, []]]
+    : [
+        ['xdg-open', []],
+        ['gio', ['open']],
+        ['nemo', []], // Mint/Cinnamon 用它，所以排在 nautilus 前面
+        ['nautilus', []],
+        ['thunar', []],
+        ['dolphin', []],
+        ['caja', []],
+        ['pcmanfm', []]
+      ]
 
-/** 图形会话是否可达 */
+/** 图形会话是否可达（DISPLAY 检查只对 Linux 有意义；macOS / Windows 图形会话永远在） */
 export function graphicalEnv() {
+  if (!IS_LINUX) return { display: true, bus: true, ok: true }
   const display = process.env.DISPLAY || process.env.WAYLAND_DISPLAY
   const bus = process.env.DBUS_SESSION_BUS_ADDRESS
   return { display: !!display, bus: !!bus, ok: !!display }

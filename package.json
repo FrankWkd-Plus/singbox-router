@@ -10,6 +10,8 @@
   "scripts": {
     "start": "node server.js",
     "core": "bash scripts/get-core.sh",
-    "test": "SBR_DATA_DIR=/tmp/sbr-selftest node scripts/selftest.mjs"
+    "test": "node scripts/selftest.mjs && node scripts/platform-check.mjs",
+    "test:unit": "node scripts/selftest.mjs",
+    "test:platform": "node scripts/platform-check.mjs"
   }
 }

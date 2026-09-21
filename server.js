@@ -20,6 +20,7 @@ import * as ruleset from './src/ruleset.js'
 import * as termproxy from './src/termproxy.js'
 import { listProcesses } from './src/processes.js'
 import { openDir } from './src/open.js'
+import { PLATFORM, PLATFORM_LABEL, IS_LINUX } from './src/platform.js'
 import { buildConfig, validate, isDirectNode } from './src/config.js'
 import { validateRule, RULE_TARGETS, describeRule } from './src/rules.js'
 
@@ -48,6 +49,10 @@ async function runFix(action) {
     }
     case 'restart-network':
       return setup.restartNetwork()
+    case 'install-desktop':
+      // 脚本最后会重启面板服务（也就是我们自己），所以它后台跑、立刻返回；
+      // 真正结果写在 setup.DESKTOP_LOG 里，前端复查时读 doctor 的桌面集成一项
+      return setup.runDesktopScript('install')
     case 'takeover-terminal':
       return termproxy.apply()
     case 'apply':
@@ -175,6 +180,8 @@ async function handleApi(req, res, url) {
   if (p === '/api/state' && method === 'GET') {
     const st = store.getState()
     return json(res, 200, {
+      platform: PLATFORM,
+      platformLabel: PLATFORM_LABEL,
       settings: st.settings,
       subs: st.subs,
       nodes: st.nodes,
@@ -416,13 +423,19 @@ async function handleApi(req, res, url) {
     return json(res, 200, { ...r, coreStatus: core.status() })
   }
 
+  // TUN / 网络重启走 Linux 特有机制（setcap+polkit / iproute2 / NetworkManager），
+  // 其他平台明确拒绝而不是让实现自己报一句看不懂的错
+  const LINUX_ONLY = '此功能目前仅支持 Linux（macOS / Windows 支持开发中，见 dev 分支路线图）'
+
   if (p === '/api/tun/authorize' && method === 'POST') {
+    if (!IS_LINUX) return json(res, 400, { error: `TUN 授权：${LINUX_ONLY}` })
     const r = await setup.authorizeTun()
     return json(res, r.ok ? 200 : 502, { ...r, capability: core.tunCapability() })
   }
 
   // TUN 残留急救（原 tun-recover.sh，doctor 的 fix:recover-tun 也调它）
   if (p === '/api/tun/recover' && method === 'POST') {
+    if (!IS_LINUX) return json(res, 400, { error: `TUN 急救：${LINUX_ONLY}` })
     if (core.status().running) await core.stop()
     core.pushLog('执行 TUN 紧急恢复（清理本项目残留的策略路由与网卡）…', 'info')
     const r = await setup.recoverTun()
@@ -431,6 +444,7 @@ async function handleApi(req, res, url) {
   }
 
   if (p === '/api/network/restart' && method === 'POST') {
+    if (!IS_LINUX) return json(res, 400, { error: `重启网络服务：${LINUX_ONLY}` })
     const r = await setup.restartNetwork()
     return json(res, r.ok ? 200 : 502, r)
   }

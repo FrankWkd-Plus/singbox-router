@@ -129,7 +129,7 @@ rulesets/*.srs          GeoIP / GeoSite 规则集
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/state` | 设置 / 订阅 / 节点 / 规则 / 内核状态一次取回,含 `dataDir` 与迁移结果 |
+| GET | `/api/state` | 设置 / 订阅 / 节点 / 规则 / 内核状态一次取回,含 `dataDir`、迁移结果、`platform` 与 `platformLabel`(前端据此门控 Linux 特有功能的 UI) |
 | POST | `/api/import` | `{text}` 多格式导入 |
 | POST | `/api/subs` | `{url, name?, ua?}` 添加订阅并拉取 |
 | POST | `/api/subs/:id/update` | 更新订阅 |
@@ -140,7 +140,7 @@ rulesets/*.srs          GeoIP / GeoSite 规则集
 | POST | `/api/nodes/reassign-ports` | 从起始值重排全部端口 |
 | POST | `/api/nodes/:id/test` · `/api/nodes/test-all` | 延迟测试(经 Clash API,需内核在跑) |
 | POST | `/api/rules` | `{domain?, ip?, process?, target, note?}` 新增分流规则(域名/IP/进程任意组合,校验不过返回 400) |
-| GET | `/api/processes` | 运行中的进程清单 `[{pid, ppid, name, path}]`(读 `/proc`,零子进程 fork),规则页进程树选择器的数据源 |
+| GET | `/api/processes` | 运行中的进程清单 `[{pid, ppid, name, path}]`,规则页进程树选择器的数据源(Linux 读 `/proc` 零 fork;macOS `ps -axo`;Windows 走 PowerShell CIM) |
 | PATCH | `/api/rules/:id` | 改规则;只带 `enabled` 时不重新校验内容 |
 | DELETE | `/api/rules/:id` | 删除规则 |
 | POST | `/api/rules/reorder` | `{ids}` 按给定顺序重排 —— **顺序即优先级** |
@@ -154,25 +154,30 @@ rulesets/*.srs          GeoIP / GeoSite 规则集
 | POST | `/api/proxy/select` | `{name}` 切换主端口所用节点 |
 | POST | `/api/mode` | `{mode: rule\|global\|direct}` |
 | GET | `/api/logs/stream` | SSE:内核日志 + 状态推送 |
-| GET | `/api/doctor` | 15 项体检一次跑完(含可脱敏粘贴的文本报告) |
-| POST | `/api/doctor/fix` | `{action}` 一键修(白名单:download-core / download-rulesets / authorize-tun / recover-tun / restart-network / install-desktop / takeover-terminal / apply) |
-| POST | `/api/core/download` | `{mirror?, version?}` 面板内下载 / 更新内核 |
-| POST | `/api/tun/authorize` · `/api/tun/recover` | pkexec 授权 TUN / 清理 TUN 残留 |
-| POST | `/api/network/restart` | 重启网络服务(断网急救) |
+| GET | `/api/doctor` | 体检一次跑完(Linux 15 项;macOS / Windows 按平台精简,含可脱敏粘贴的文本报告) |
+| POST | `/api/doctor/fix` | `{action}` 一键修(白名单:download-core / download-rulesets / authorize-tun / recover-tun / restart-network / install-desktop / takeover-terminal / apply;其中 TUN / 网络 / 桌面三项仅 Linux,其余动作全平台) |
+| POST | `/api/core/download` | `{mirror?, version?}` 面板内下载 / 更新内核(Linux / macOS 下 tar.gz,Windows 下 zip 自动解压) |
+| POST | `/api/tun/authorize` · `/api/tun/recover` | pkexec 授权 TUN / 清理 TUN 残留(仅 Linux,其它平台 400) |
+| POST | `/api/network/restart` | 重启网络服务(断网急救,仅 Linux,其它平台 400) |
 | GET | `/api/termproxy` · POST `/api/termproxy` | 终端代理接管状态 / `{on: bool}` |
 
 前端所有 DOM 都用 `document.createElement` 构建,**从不拼 `innerHTML`** —— 节点名来自订阅,是不可信输入。
 
 ## 自检
 
-不需要内核,纯验证解析与配置生成:
+不需要内核,也不需要设任何环境变量:
 
 ```bash
-npm test
-# 等价于 SBR_DATA_DIR=/tmp/sbr-selftest node scripts/selftest.mjs
+npm test                # 全部
+npm run test:unit       # 只跑解析与配置生成
+npm run test:platform   # 只跑多平台门控
 ```
 
-**77 项断言**,覆盖:
+`npm test` 直接跑就行 —— 没给 `SBR_DATA_DIR` 时脚本会自己建一个临时目录并重开一次
+自己(早期版本要求调用方写成 `SBR_DATA_DIR=/tmp/xxx node ...`,那是 shell 语法,
+Windows 的 cmd.exe 不认,`/tmp` 在那儿也不存在)。
+
+**单元测试 83 项断言**,覆盖:
 
 - YAML 解析器边界:嵌套块映射、行内注释剥离(引号内 `#` 保留)、`-   key` 多空格缩进、流式映射、点分 IP 不被当成小数
 - Clash → sing-box 字段映射
@@ -182,8 +187,36 @@ npm test
 - 数据目录:`SBR_DATA_DIR` 优先、`~/.singbox-router` 默认值(**子进程**里验证,不碰真实目录)、运行期文件全部落在数据目录内
 - 自定义规则:输入规范化(协议前缀 / 路径 / `*.` / 大小写)、裸 IP 补掩码、**IP 正则被拒绝并给出 CIDR 建议**、**RE2 不支持的构造在保存时就拦下**(而 `(?P<name>…)` 必须放行)、悬空节点引用不产出规则
 - 国内自动分流:`local` 只引用本地绝对路径、**geo 规则排在所有显式规则之后**、DNS 侧配套规则、`remote` 带 `download_detour` 与更新周期、镜像拼接、`auto` 的退回逻辑、缺文件时 `validate()` 说清缺哪份
+- 归档解析:`tarFind` / `zipFind` 对**真实** `.tar.gz` / `.zip` 的解析 —— 夹具由 Python 的
+  `zipfile` / `tarfile` 生成(`scripts/fixtures/archives.mjs`),不是自己拼的字节,所以比的是
+  「另一套独立实现产出的归档」。覆盖子目录里的目标文件、目录项不被误命中、zip 的
+  stored 与 deflate 两条解压分支、EOCD 后面带归档注释、以及**数据被截断时返回 null
+  而不是崩在越界读上**
 
 带 ★ 的断言守的是核心不变量,改动路由生成逻辑时最该看它们。测试夹具里的 UUID、IP、公钥都是合成值(IP 用 RFC 5737 文档保留段)。geo 相关的断言用**伪造的 `.srs` 文件**(只有魔数)驱动,全程不联网。
+
+### 平台门控测试
+
+`scripts/platform-check.mjs` 在**子进程里改写 `process.platform`** 后再加载各模块,
+于是 `platform.js` 的 `IS_LINUX` / `IS_MAC` / `IS_WIN` 就是那个平台的值,Linux /
+macOS / Windows / 未知平台各跑一遍,断言:
+
+- `RELEASE_OS` / `CORE_BIN` / `OPENER` 这几个由平台派生的常量
+- TUN 能力判定在非 Linux 上给出 `reason: 'platform'` 和一条可读的替代方案
+- 非 Linux 不探测 TUN 残留、Windows 不做进程冲突检查
+- 终端代理在 Windows 上 `supported: false` 且给 PowerShell 命令、`apply()` 明确拒绝
+- 系统代理在非 Linux 上 `supported: false`、`apply()` 明确拒绝
+- 各平台认的可执行文件魔数(ELF / Mach-O / FAT / MZ),认错了要么装上个跑不起来的
+  文件、要么把好文件当错误页扔掉
+- 生成的配置里 `iproute2_table_index` / `iproute2_rule_index` **只**出现在 Linux
+- 体检项按平台裁剪(非 Linux 没有 tun / stale-tun / escalation / sysproxy / desktop,
+  Windows 没有 conflicts),且**每个留在表里的修复动作都在白名单内** —— 否则面板上
+  点一下必然报「没有实现」
+- 未知平台上下载内核明确报「暂不支持」,而不是拼出一个 404 的 URL
+
+它验的是**门控对不对**,不是「那个平台上功能好不好用」—— TUN 在 macOS 上到底能不能
+跑,仍然只能在 macOS 上验。少数断言要宿主真的具备某个条件(装没装 gsettings),那些
+只在「测的就是本机平台」时才跑,否则换台机器就假失败。
 
 ## 目录结构
 
@@ -214,7 +247,9 @@ scripts/tun-recover.sh 断网急救
 scripts/install-app.sh 装成桌面应用（服务 + 托盘 + 菜单入口）
 scripts/uninstall-app.sh
 scripts/build-deb.sh   打 .deb 包
-scripts/selftest.mjs   77 项断言
+scripts/selftest.mjs   83 项断言（解析 / 配置生成 / 归档解析）
+scripts/platform-check.mjs  多平台门控冒烟测试
+scripts/fixtures/archives.mjs  归档夹具（Python zipfile / tarfile 生成，附生成配方）
 
 ~/.singbox-router/     运行期数据（状态、凭据、规则集、内核缓存），见上文「数据目录」
 ```
