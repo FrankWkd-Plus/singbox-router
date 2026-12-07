@@ -161,7 +161,6 @@ command -v update-desktop-database >/dev/null && update-desktop-database "$DESKT
 
 # 重启 GUI：装两次不要出现两个托盘图标
 pkill -f "python3 $GUI" 2>/dev/null || true
-pkill -f "python3 $ROOT/app/tray.py" 2>/dev/null || true
 sleep 0.5
 nohup python3 "$GUI" >/dev/null 2>&1 &
 

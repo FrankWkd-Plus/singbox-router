@@ -59,6 +59,11 @@ async function runFix(action) {
       await core.applyChanges()
       dirty = false
       return { ok: true, message: '配置已应用' }
+    case 'kill-orphan': {
+      const ok = await core.killOrphanCore()
+      if (!ok) return { ok: false, error: '没有找到可停止的旧内核，或它未响应 SIGTERM' }
+      return { ok: true, message: '旧内核已停止，现在可以正常启动' }
+    }
     default:
       throw new Error(`修复动作没有实现：${action}`)
   }

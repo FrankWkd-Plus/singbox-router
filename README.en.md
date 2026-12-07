@@ -120,7 +120,7 @@ Don't use both — the two installs use the same service and autostart filenames
 | **Subscriptions** | Fetched by User-Agent, synced incrementally (gone nodes removed, surviving nodes keep their assigned ports) | [reference](docs/reference.md#订阅) |
 | **Multi-format import** | base64 subscriptions / 8 share-link schemes / Clash YAML / sing-box JSON / a JS object literal | [reference](docs/reference.md#支持导入的格式) |
 | **System proxy takeover** | Via `gsettings`; the previous values are backed up to disk first, and restored automatically if the core dies | [reference](docs/reference.md#系统代理接管) |
-| **TUN mode** | Captures programs that ignore the system proxy (Telegram, CLI tools). No root, no password prompts | [tun](docs/tun.md) |
+| **TUN mode** | Captures programs that ignore the system proxy (Telegram, CLI tools). No root, no password prompts; stale routes from a crashed core are **cleaned up automatically on the next start** | [tun](docs/tun.md) |
 | **Custom rules** | Process / IP / website; domains and process paths **support regex**; list order is priority | [splitting](docs/splitting.md#自定义分流规则) |
 | **China auto-direct** | Optional. GeoIP + GeoSite hits go direct; rule sets are downloaded to disk first, then referenced | [splitting](docs/splitting.md#国内自动分流) |
 | **Doctor** | 15-point checkup (permissions, conflicts, stale TUN routes, ports, config…); fixable issues get a one-click button. The copyable report contains **no nodes, subscription URLs or secrets** | — |

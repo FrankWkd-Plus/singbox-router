@@ -9,3 +9,10 @@ vendor/*.mjs
 
 node_modules/
 *.log
+
+# Python 字节码（托盘 / 窗口运行时生成）
+app/__pycache__/
+
+# Claude Code 会话本地文件（本机环境注入的设备文件，不属于项目）
+.claude/
+.mcp.json

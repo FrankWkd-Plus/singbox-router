@@ -173,9 +173,9 @@ bash scripts/build-deb.sh && sudo apt install ./dist/singbox-router_*.deb
 
 1. **权限** —— 内核有没有 `CAP_NET_ADMIN`
 2. **冲突** —— 自动识别 v2rayA / v2rayN / Clash 在跑并拒绝启动（它们和 TUN 会互相抢路由）
-3. **残留** —— 上次异常退出留下的死策略路由
+3. **残留** —— 上次异常退出留下的死策略路由；**检测到时启动会自动清理后继续**，不用先手动急救
 
-路由表索引**刻意错开**（本项目 `sbr-tun` / 表 2023 / 段 9100，sing-box 默认和 v2rayN 用 2022 / 9000）：内核层面不再互相覆盖，急救脚本**只清理自己的资源，绝不会拆掉别人正在工作的 TUN**。国外 DNS 走 DoT 而非 UDP —— UDP DNS 在很多节点上会超时，表现就是「网页能连但域名解析不了」。万一还是断网了：排查页或托盘「TUN 断网急救」一键恢复（面板打不开时托盘那条路还在）。
+路由表索引**刻意错开**（本项目 `sbr-tun` / 表 2023 / 段 9100，sing-box 默认和 v2rayN 用 2022 / 9000）：内核层面不再互相覆盖，急救脚本**只清理自己的资源，绝不会拆掉别人正在工作的 TUN**。国外 DNS 支持 DoT 与 DoH（填 `https://` 开头的地址），均经代理走 TCP —— UDP DNS 在很多节点上会超时，表现就是「网页能连但域名解析不了」。万一还是断网了：排查页或托盘「TUN 断网急救」一键恢复（面板打不开时托盘那条路还在）。
 
 细节（polkit 四个动作为什么也要授权、DNS 双重劫持、优雅停止验证记录）见 **[docs/tun.md](docs/tun.md)**。
 
@@ -183,7 +183,7 @@ bash scripts/build-deb.sh && sudo apt install ./dist/singbox-router_*.deb
 
 ## 排查（doctor）：坏了能自己救
 
-面板第 5 个标签页，Linux 上 15 项检查一次跑完（macOS / Windows 按平台自动精简，只留有意义的项）：Node / 内核版本 / 数据目录 / 端口占用 / 配置自检 / 规则集 / TUN 权限 / **TUN 残留** / 代理冲突 / pkexec 提权链 / 系统代理 / 终端代理 / 图形会话 / 桌面集成 / 内核运行态。**能修的直接给按钮**：下载内核、下载规则集、授权 TUN、清理残留、重启网络、装桌面集成、接管终端、应用配置 —— 原来要开终端跑脚本的事全变成一次点击。
+面板第 5 个标签页，Linux 上 15 项检查一次跑完（macOS / Windows 按平台自动精简，只留有意义的项）：Node / 内核版本 / 数据目录 / 端口占用 / 配置自检 / 规则集 / TUN 权限 / **TUN 残留** / 代理冲突 / pkexec 提权链 / 系统代理 / 终端代理 / 图形会话 / 桌面集成 / 内核运行态。**能修的直接给按钮**：下载内核、下载规则集、授权 TUN、清理残留、重启网络、装桌面集成、接管终端、应用配置、接管旧内核 —— 原来要开终端跑脚本的事全变成一次点击。
 
 「复制报告」产出的文本**不含节点、订阅链接、密码、Clash secret**，可以直接贴到 issue 里求助。
 
@@ -216,6 +216,7 @@ bash scripts/build-deb.sh && sudo apt install ./dist/singbox-router_*.deb
 | POST | `/api/rules` · `/api/rules/reorder` | 自定义规则（顺序即优先级） |
 | POST | `/api/core/start` · `stop` · `restart` · `apply` | 内核控制 |
 | GET | `/api/doctor` · POST `/api/doctor/fix` | 体检（Linux 15 项，按平台精简） / 一键修 |
+| POST | `/api/core/kill-orphan` | 接管孤儿内核（服务重启后旧内核占着端口时一键停掉） |
 | POST | `/api/core/download` · `/api/rulesets/update` | 面板内下载内核 / 规则集 |
 | POST | `/api/tun/authorize` · `/api/tun/recover` · `/api/network/restart` | 特权动作（pkexec） |
 | GET/POST | `/api/termproxy` | 终端代理接管 |

@@ -149,13 +149,14 @@ rulesets/*.srs          GeoIP / GeoSite 规则集
 | POST | `/api/open/config-dir` | 用文件管理器打开数据目录;打不开时返回路径供面板复制 |
 | PATCH | `/api/settings` | 改设置 |
 | POST | `/api/core/start` · `stop` · `restart` · `apply` | 内核控制 |
+| POST | `/api/core/kill-orphan` | 停掉孤儿内核（服务重启后旧 sing-box 还活着占着端口）。只匹配本项目配置路径，不碰其它客户端的内核；没有孤儿返回 409 |
 | GET | `/api/config` | 预览生成的 sing-box 配置 |
 | POST | `/api/sysproxy` | `{on: bool}` |
 | POST | `/api/proxy/select` | `{name}` 切换主端口所用节点 |
 | POST | `/api/mode` | `{mode: rule\|global\|direct}` |
 | GET | `/api/logs/stream` | SSE:内核日志 + 状态推送 |
 | GET | `/api/doctor` | 体检一次跑完(Linux 15 项;macOS / Windows 按平台精简,含可脱敏粘贴的文本报告) |
-| POST | `/api/doctor/fix` | `{action}` 一键修(白名单:download-core / download-rulesets / authorize-tun / recover-tun / restart-network / install-desktop / takeover-terminal / apply;其中 TUN / 网络 / 桌面三项仅 Linux,其余动作全平台) |
+| POST | `/api/doctor/fix` | `{action}` 一键修(白名单:download-core / download-rulesets / authorize-tun / recover-tun / restart-network / install-desktop / takeover-terminal / apply / kill-orphan;其中 TUN / 网络 / 桌面三项仅 Linux,其余动作全平台) |
 | POST | `/api/core/download` | `{mirror?, version?}` 面板内下载 / 更新内核(Linux / macOS 下 tar.gz,Windows 下 zip 自动解压) |
 | POST | `/api/tun/authorize` · `/api/tun/recover` | pkexec 授权 TUN / 清理 TUN 残留(仅 Linux,其它平台 400) |
 | POST | `/api/network/restart` | 重启网络服务(断网急救,仅 Linux,其它平台 400) |

@@ -590,6 +590,18 @@ function checkCoreRunning(running, st) {
       detail: `正在运行（PID ${st.pid}${secs !== null ? `，已运行 ${secs} 秒` : ''}）`
     }
   }
+  // 孤儿内核：面板服务重启过，旧 sing-box 还活着占着端口 —— 现在点「启动」
+  // 只会报端口被占。doctor 把它显式摆出来并给一键接管，用户不用猜原因。
+  if (st.orphanCore) {
+    return {
+      id: 'running',
+      title: '内核状态',
+      level: 'warn',
+      detail: '发现孤儿内核：面板服务重启过，此前的 sing-box 还在运行并占着主端口与 Clash API。',
+      more: '这是 systemd 硬杀面板时留下的（老版本 systemd 杀不动跨 cgroup 的子进程）。点「接管旧内核」把它停掉，之后就能正常启动。',
+      fix: { action: 'kill-orphan', label: '接管旧内核' }
+    }
+  }
   return { id: 'running', title: '内核状态', level: 'info', detail: '未运行' }
 }
 
@@ -600,7 +612,7 @@ function checkCoreRunning(running, st) {
  * @param {{dirty?: boolean}} ctx 面板传进来的"有改动未应用"标记
  */
 export async function run(ctx = {}) {
-  const st = core.status()
+  const st = await core.statusAsync()
   const running = !!st.running
 
   // Linux 特有机制（getcap/pkexec/gsettings/systemd 桌面集成、iproute2 残留探测）
@@ -697,5 +709,6 @@ export const FIX_ACTIONS = [
   'restart-network',
   'install-desktop',
   'takeover-terminal',
-  'apply'
+  'apply',
+  'kill-orphan'
 ]
