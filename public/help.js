@@ -122,8 +122,8 @@ export const HELP = {
     a: 'tun-dns'
   },
   dnsRemote: {
-    t: '国外 DNS（经代理，DoT/853）',
-    d: '默认 `8.8.8.8`，走 **DoT（TLS/853）经代理出站**，不用 UDP。UDP DNS 穿代理依赖节点的 UDP 转发能力，很多节点会超时丢包 —— 表现就是「网页能连但域名解析不了」。DoT 基于 TCP，任何代理都能稳定承载。',
+    t: '国外 DNS（经代理，DoT / DoH）',
+    d: '默认 `8.8.8.8`，走 **DoT（TLS/853）经代理出站**；填 `https://` 开头的地址则改用 **DoH**（如 `https://dns.google/dns-query`）。不用 UDP：UDP DNS 穿代理依赖节点的 UDP 转发能力，很多节点会超时丢包 —— 表现就是「网页能连但域名解析不了」。DoT/DoH 都基于 TCP，任何代理都能稳定承载。',
     a: 'tun-dns'
   },
 

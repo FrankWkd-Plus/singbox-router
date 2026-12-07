@@ -172,13 +172,37 @@ export function buildConfig() {
   }
 
   // ------------------------------------------------------------------ DNS
+  // 国外 DNS 支持两种写法：填 IP/域名走 DoT(TCP/853)；填 https:// 开头的 URL 走 DoH。
+  // 两者都经代理出站：UDP DNS 穿代理依赖出站的 UDP 转发能力，很多节点上会超时或丢包，
+  // 表现就是「能连但解析不了域名」；DoT/DoH 都基于 TCP，任何代理都能稳定承载。
+  const remoteRaw = String(s.dnsRemote || '8.8.8.8').trim()
+  let remoteServer
+  if (/^https:\/\//i.test(remoteRaw)) {
+    let u
+    try {
+      u = new URL(remoteRaw)
+    } catch {
+      throw new Error(`国外 DNS 的 DoH 地址不合法：${remoteRaw}`)
+    }
+    remoteServer = {
+      tag: 'dns-remote',
+      type: 'https',
+      server: u.hostname,
+      server_port: Number(u.port) || 443,
+      path: (u.pathname || '/dns-query') + (u.search || ''),
+      // DoH 服务器自己的域名要先解析，用国内 DNS 做 bootstrap，避免解析自己
+      domain_resolver: 'dns-local',
+      detour: 'proxy'
+    }
+  } else {
+    remoteServer = { tag: 'dns-remote', type: 'tls', server: remoteRaw, server_port: 853, detour: 'proxy' }
+  }
+
   const dns = {
     servers: [
       // 国内 DNS 直连走 UDP，快。direct 出站解析域名也用它。
       { tag: 'dns-local', type: 'udp', server: s.dnsLocal || '223.5.5.5' },
-      // 国外 DNS 走 DoT(TCP/853)而不是 UDP：UDP DNS 穿代理依赖出站的 UDP 转发能力，
-      // 很多节点上会超时或丢包，表现就是「能连但解析不了域名」。DoT 基于 TCP，任何代理都能稳定承载。
-      { tag: 'dns-remote', type: 'tls', server: s.dnsRemote || '8.8.8.8', server_port: 853, detour: 'proxy' }
+      remoteServer
     ],
     rules: [
       { clash_mode: 'direct', server: 'dns-local' },
