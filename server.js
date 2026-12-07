@@ -186,7 +186,7 @@ async function handleApi(req, res, url) {
       subs: st.subs,
       nodes: st.nodes,
       rules: st.rules,
-      status: { ...core.status(), dirty },
+      status: { ...(await core.statusAsync()), dirty },
       coreVersion: core.coreVersion(),
       issues: validate(),
       proxyUtils: !!(await parse.loadProxyUtils()),
@@ -403,6 +403,14 @@ async function handleApi(req, res, url) {
     const r = await core.restart()
     dirty = false
     return json(res, 200, r)
+  }
+  // 孤儿内核（服务重启后旧 sing-box 还活着占着端口）：停掉它，之后正常 start 才能成功
+  if (p === '/api/core/kill-orphan' && method === 'POST') {
+    const ok = await core.killOrphanCore()
+    return json(res, ok ? 200 : 409, {
+      ok,
+      message: ok ? '旧内核已停止，现在可以正常启动' : '没有找到可停止的旧内核，或它未响应'
+    })
   }
   if (p === '/api/core/apply' && method === 'POST') {
     const r = await core.applyChanges()

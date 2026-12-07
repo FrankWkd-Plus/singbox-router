@@ -129,16 +129,23 @@ export async function apply() {
     fs.writeFileSync(BACKUP, JSON.stringify({ at: Date.now(), values }, null, 2))
   }
 
-  // mixed 入站同时提供 HTTP 与 SOCKS，所以三者可以指同一个端口
-  await gset('org.gnome.system.proxy.http', 'host', host)
-  await gset('org.gnome.system.proxy.http', 'port', String(port))
-  await gset('org.gnome.system.proxy.https', 'host', host)
-  await gset('org.gnome.system.proxy.https', 'port', String(port))
-  await gset('org.gnome.system.proxy.socks', 'host', host)
-  await gset('org.gnome.system.proxy.socks', 'port', String(port))
-  await gset('org.gnome.system.proxy', 'ignore-hosts', gvStringArray(bypass))
-  await gset('org.gnome.system.proxy', 'use-same-proxy', 'true')
-  await gset('org.gnome.system.proxy', 'mode', 'manual')
+  // mixed 入站同时提供 HTTP 与 SOCKS，所以三者可以指同一个端口。
+  // 并发而不是串行：每个 gsettings 都是一次独立 DBus 往返，串行 9 次在最坏情况
+  // 下要 9 × 8s；并发只有一轮。gsettings 的写入没有先后依赖（最后 mode 才是
+  // 生效开关），顺序无关，可以放心一把梭。
+  await Promise.all([
+    gset('org.gnome.system.proxy.http', 'host', host),
+    gset('org.gnome.system.proxy.http', 'port', String(port)),
+    gset('org.gnome.system.proxy.https', 'host', host),
+    gset('org.gnome.system.proxy.https', 'port', String(port)),
+    gset('org.gnome.system.proxy.socks', 'host', host),
+    gset('org.gnome.system.proxy.socks', 'port', String(port)),
+    gset('org.gnome.system.proxy', 'ignore-hosts', gvStringArray(bypass)),
+    gset('org.gnome.system.proxy', 'use-same-proxy', 'true'),
+    // mode 放最后一批也无所谓 —— 它们的到达顺序不影响结果（mode 是唯一的生效开关，
+    // 其余只是值）。全部失败时 Promise.all 抛第一个错。
+    gset('org.gnome.system.proxy', 'mode', 'manual')
+  ])
 
   writeEnvFile()
   return state()
@@ -150,15 +157,20 @@ export async function restore() {
   if (!b) return state()
 
   if (await available()) {
-    // 先把 mode 拉回去，尽快恢复联网，再慢慢还原其余键
+    // 先把 mode 拉回去（尽快恢复联网），其余键并发还原 —— 理由同 apply()：
+    // 串行 10 次最坏 80 秒，内核退出钩子跟着挂住，被 systemd 硬杀后反而留下
+    // 更烂的状态。mode 单独跑，其余 Promise.allSettled 一轮搞定。
     const mode = b.values['org.gnome.system.proxy::mode']
     if (mode) await gset('org.gnome.system.proxy', 'mode', mode).catch(() => {})
 
-    for (const [k, v] of Object.entries(b.values)) {
-      const [schema, key] = k.split('::')
-      if (key === 'mode') continue
-      await gset(schema, key, v).catch(() => {})
-    }
+    await Promise.allSettled(
+      Object.entries(b.values)
+        .filter(([k]) => !k.endsWith('::mode'))
+        .map(([k, v]) => {
+          const [schema, key] = k.split('::')
+          return gset(schema, key, v).catch(() => {})
+        })
+    )
   }
 
   // 不删除，改名保留一份原值快照，方便出问题时人工核对

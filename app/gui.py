@@ -448,7 +448,25 @@ class Tray:
         notify("打不开文件管理器，路径已复制", f"{target}\n{detail}")
 
     def on_start_core(self, _):
-        self.act("启动内核", lambda: api("/api/core/start", "POST", timeout=60))
+        self.act("启动内核", self._start_core)
+
+    def _start_core(self):
+        """启动内核。失败若是端口占用（典型：服务重启后旧内核还活着），先接管旧内核再启动一次"""
+        try:
+            return api("/api/core/start", "POST", timeout=60)
+        except urllib.error.HTTPError as e:
+            msg = ""
+            try:
+                msg = json.loads(e.read().decode()).get("error", "")
+            except Exception:
+                msg = str(e)
+            if "占用" in msg or "占用" in str(msg):
+                try:
+                    api("/api/core/kill-orphan", "POST", timeout=30)
+                    return api("/api/core/start", "POST", timeout=60)
+                except Exception:
+                    raise e
+            raise
 
     def on_stop_core(self, _):
         self.act("停止内核", lambda: api("/api/core/stop", "POST", timeout=60))

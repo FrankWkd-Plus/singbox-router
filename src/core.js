@@ -209,6 +209,80 @@ export function staleTunState() {
 }
 
 /**
+ * 孤儿内核：面板进程没了（服务重启 / 崩溃 / SIGKILL），但它此前 spawn 的
+ * sing-box 还活着。systemd 老版本杀不动跨 cgroup 的子进程（日志里见过
+ * "Unit process (sing-box) remains running after unit stopped"），留下的内核
+ * 仍然占着主端口、Clash API 和 TUN 网卡 —— 此时面板显示「已停止」，用户点
+ * 启动却报端口被占用，怎么重启服务都没用。探测方式：Clash API 是否还在应答
+ * （我们没跑 proc 却应答 = 别的内核在听）。绝不去 kill —— 只是把这件事告诉
+ * UI，处置按钮（停止旧内核）在面板/托盘上。
+ */
+let orphanCache = { at: 0, pid: null }
+
+export async function orphanCore() {
+  if (proc) return null // 自己的内核在跑，谈不上孤儿
+  // 只缓存「确认有孤儿」：端口被占这件事短时间内不会自己变。反之「没有」
+  // 不缓存 —— 用户刚停完旧内核就该立刻能启动，探测本身只是一次本地 HTTP
+  // 往返（1.5s 超时上限），每次真实探测完全可承受。
+  if (orphanCache.pid && Date.now() - orphanCache.at < 10000) return orphanCache.pid
+  let pid = null
+  try {
+    // /version 应答里带 version/meta 字段才认 —— 避免把恰好监听同一端口的
+    // 别的程序（或别人的 Clash 客户端）误报成我们的孤儿内核
+    const s = settings()
+    const res = await fetch(`http://127.0.0.1:${s.clashApiPort}/version`, { signal: AbortSignal.timeout(1500) })
+    if (res.ok) {
+      const body = await res.json().catch(() => null)
+      if (body && (body.version || body.meta)) pid = 'unknown'
+    }
+  } catch {
+    pid = null
+  }
+  if (pid) orphanCache = { at: Date.now(), pid }
+  else orphanCache = { at: 0, pid: null }
+  return pid
+}
+
+/** 停掉孤儿内核（面板「接管旧内核」按钮调这里）。成功返回 true。 */
+export async function killOrphanCore() {
+  if (proc) return false
+  if (!IS_LINUX && !IS_MAC) return false
+  // 匹配依据必须是「我们的配置文件路径」而不是泛泛的 sing-box run ——
+  // v2rayN 等客户端的内核同样是 sing-box run，按后者匹配会误杀别人的内核。
+  // 我们 spawn 时固定带 `-c <DATA_DIR>/config.json`，孤儿必然携带这个特征。
+  const pattern = CONFIG_FILE.replace(/\//g, '\\/')
+  try {
+    const out = execFileSync('pgrep', ['-f', pattern], { encoding: 'utf8', timeout: 4000 })
+    const pids = out.split('\n').map((x) => Number(x.trim())).filter((x) => x > 0)
+    if (!pids.length) return false
+    for (const pid of pids) {
+      // 只发 SIGTERM：sing-box 收到会自己拆 TUN 路由，比 SIGKILL 干净
+      try {
+        process.kill(pid, 'SIGTERM')
+      } catch {
+        // 权限不够或进程已退出 —— 不阻塞其余 pid
+      }
+    }
+    // 给最多 8 秒等它们退干净
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline) {
+      const rest = execFileSync('pgrep', ['-f', pattern], { encoding: 'utf8', timeout: 4000 })
+        .split('\n').filter((x) => x.trim()).length
+      if (!rest) {
+        pushLog('旧内核已退出，端口已释放', 'info')
+        orphanCache = { at: 0, pid: null }
+        return true
+      }
+      await new Promise((r) => setTimeout(r, 500))
+    }
+    pushLog('旧内核未响应 SIGTERM，部分进程可能仍在运行', 'warn')
+    return false
+  } catch {
+    return false // pgrep 没找到 = 没有孤儿
+  }
+}
+
+/**
  * 子进程探测的短缓存。
  *
  * staleTunState（2 个 ip 子进程）和 globalProxyConflicts（1 个 ps 子进程）
@@ -308,6 +382,13 @@ export function status() {
   }
 }
 
+/** status() 的异步版：多了孤儿内核探测（要问一次 Clash API，不能同步做） */
+export async function statusAsync() {
+  const base = status()
+  base.orphanCore = await orphanCore()
+  return base
+}
+
 /** 轮询 Clash API 直到就绪，确认内核真的起来了 */
 async function waitReady(timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs
@@ -345,9 +426,30 @@ export async function start() {
   const probe = probeResults(true)
   const stale = probe.stale
   if (stale.length) {
-    throw new Error(
-      '检测到上次 TUN 异常退出的残留：' + stale.join('、') + '。请执行 bash scripts/tun-recover.sh 清理后再启动。'
-    )
+    // 自动急救代替「报错让用户去敲命令」：残留一定意味着上一次没有正常退出，
+    // 而那些残留 100% 属于本项目（探测只认我们的网卡名 + 规则索引段），清掉
+    // 没有任何副作用。内核此刻必然不在跑（start 的第一行就保证了），拆路由
+    // 不会伤到活着的流量 —— 这正是 tun-recover 脚本注释里写明的安全前提。
+    // 以前只报错不处理，结果就是「TUN 经常失灵」的主要形态：服务重启、开机
+    // 自启、崩溃恢复三条路全被同一个残留堵死，每次都要人肉开终端。
+    if (!IS_LINUX) {
+      throw new Error('检测到上次 TUN 异常退出的残留：' + stale.join('、') + '。请执行 bash scripts/tun-recover.sh 清理后再启动。')
+    }
+    pushLog('检测到上次异常退出的残留：' + stale.join('、') + '，启动前自动清理…', 'warn')
+    try {
+      // 残留清理需要 root（改全局路由表）。capability 让内核不需要 root，但面板
+      // 后端自己仍然不是 root，走 pkexec/sudo 调 helper；弹不出授权框（无图形
+      // 会话）时 recoverTun 返回 ok:false，退回原报错路径并说明原因。
+      const setup = await import('./setup.js')
+      const r = await setup.recoverTun()
+      if (!r.ok) throw new Error(r.error || '清理未成功')
+      pushLog('残留已清理，继续启动', 'info')
+    } catch (e) {
+      throw new Error(
+        '检测到上次 TUN 异常退出的残留：' + stale.join('、') + '。自动清理失败（' + e.message + '）。' +
+        '请执行 bash scripts/tun-recover.sh 清理后再启动，或在面板「排查页」点「清理 TUN 残留」。'
+      )
+    }
   }
 
   if (s.tunEnabled) {
@@ -450,9 +552,14 @@ export async function start() {
 
 export async function stop() {
   stopping = true
-  await sysproxy.restore().catch(() => {})
+  // 先还原系统代理？不 —— 顺序反过来：先停内核再还原代理。旧顺序里 restore
+  // 排在最前面，DBus 卡顿时这里能挂 88 秒（11 个 gsettings × 8s 超时），内核
+  // 还没停就被 systemd 硬杀，TUN 路由全残留。先停内核（SIGTERM 让 sing-box
+  // 自己拆网卡删路由），代理只是浏览器的指向，晚还原几秒不会断网。
 
   if (!proc) {
+    // 内核没在跑也可能有代理残留（上次异常退出），照样还原
+    await sysproxy.restore().catch(() => {})
     events.emit('status', status())
     return { ok: true, already: true }
   }
@@ -460,17 +567,26 @@ export async function stop() {
   const child = proc
   child.kill('SIGTERM')
 
+  // TUN 模式下退出要做的事远比普通模式多：拆网卡、删几十条策略路由、
+  // 通过 D-Bus 让 systemd-resolved 还原 DNS（polkit 走完一遍）。系统繁忙或
+  // DBus 慢时 5 秒远远不够 —— 超时后 SIGKILL 的代价是路由残留、整机断网，
+  // 比「停止按钮多转几秒圈」贵得多。所以看 TUN 开关给宽限：TUN 15s，普通 5s。
+  const s = settings()
+  const graceMs = s.tunEnabled ? 15000 : 5000
   const exited = await new Promise((resolve) => {
-    const t = setTimeout(() => resolve(false), 5000)
+    const t = setTimeout(() => resolve(false), graceMs)
     child.once('exit', () => {
       clearTimeout(t)
       resolve(true)
     })
   })
   if (!exited) {
-    pushLog('内核未响应 SIGTERM，强制结束', 'warn')
+    pushLog('内核未响应 SIGTERM，强制结束（残留的 TUN 路由会在下次启动时自动清理）', 'warn')
     child.kill('SIGKILL')
   }
+
+  // 内核停完再还原系统代理：DBus 卡死时这一步慢就慢吧，网络已经由内核自己恢复了
+  await sysproxy.restore().catch(() => {})
 
   proc = null
   startedAt = null
@@ -481,7 +597,7 @@ export async function stop() {
   const stale = probeResults(true).stale
   if (stale.length) {
     pushLog(
-      '⚠ 内核已停止但仍有残留：' + stale.join('、') + '。请执行 bash scripts/tun-recover.sh 恢复网络。',
+      '⚠ 内核已停止但仍有残留：' + stale.join('、') + '。下次启动时会自动清理；若当前网络异常，可先执行 bash scripts/tun-recover.sh。',
       'error'
     )
   }

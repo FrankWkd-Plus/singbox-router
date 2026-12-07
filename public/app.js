@@ -146,6 +146,26 @@ function renderStatus() {
   $('#dirty-pill').hidden = !st.dirty
   $('#btn-apply').classList.toggle('primary', !!st.dirty)
 
+  // 孤儿内核：服务重启后旧 sing-box 还活着，占着端口导致「启动」永远失败。
+  // 有提示 + 一键接管，别让用户猜「为什么明明停止了端口还被占用」。
+  const orphanPill = $('#orphan-pill')
+  if (orphanPill) {
+    orphanPill.hidden = !st.orphanCore || st.running
+    if (!orphanPill.hidden) {
+      orphanPill.textContent = '⚠ 发现残留的旧内核（占着端口）—— 点我接管'
+      orphanPill.className = 'pill off'
+      orphanPill.onclick = async () => {
+        try {
+          const r = await api('/api/core/kill-orphan', 'POST')
+          toast(r.message || '已接管', 'ok')
+        } catch (e) {
+          toast(e.message, 'err')
+        }
+        await refresh()
+      }
+    }
+  }
+
   $('#core-version').textContent = state.coreVersion
     ? state.coreVersion + (state.proxyUtils ? ' · proxy-utils 已加载' : '')
     : '未找到 sing-box 内核'
@@ -885,18 +905,37 @@ function render() {
 }
 
 let lastStateJson = ''
+let toastFailAt = 0
 async function refresh() {
   try {
     const next = await api('/api/state')
+    toastFailAt = 0
     // 状态没变就不重渲染：每 15s 一次的全表 DOM 重建是面板「莫名一顿」的来源，
-    // 而绝大多数轮询的返回和上一次完全相同
+    // 而绝大多数轮询的返回和上一次完全相同。
+    //
+    // 还有一层：正在设置页打字时全量渲染会把输入框的值重置回 state —— 15 秒
+    // 一次，正打着的字被吞。所以「设置了 dirty 标记且焦点在输入框里」时跳过
+    // 这次重渲染（数据先暂存，焦点离开后下次轮询照常应用）。
     const j = JSON.stringify(next)
     if (j === lastStateJson) return
+    const active = document.activeElement
+    const typing = active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')
+      && active.closest('.tab.active, dialog')
+    if (typing && lastStateJson) {
+      // 有焦点在表单里就先不渲染，也不更新快照（数据没有丢，下次照常渲染）
+      return
+    }
     lastStateJson = j
     state = next
     render()
   } catch (e) {
-    toast('读取状态失败：' + e.message, 'err')
+    // 断网/面板重启期间每 15s 弹一次 toast 纯属折磨（曾见 43MB 的报错日志）。
+    // 30 秒内只提示一次，恢复后立刻归零。
+    const now = Date.now()
+    if (now - toastFailAt > 30000) {
+      toastFailAt = now
+      toast('读取状态失败：' + e.message, 'err')
+    }
   }
 }
 
@@ -1338,11 +1377,25 @@ $('#btn-clear-logs').addEventListener('click', () => logBox.replaceChildren())
 function appendLog(entry) {
   const time = new Date(entry.at).toLocaleTimeString('zh-CN', { hour12: false })
   const cls = entry.level === 'error' ? 'lv-error' : entry.level === 'warn' ? 'lv-warn' : entry.level === 'info' ? 'lv-info' : ''
-  logBox.append(el('div', { class: cls, text: `${time}  ${entry.text}` }))
+  const div = el('div', { class: cls, text: `${time}  ${entry.text}` })
+  logBox.append(div)
   // 上限对齐后端 LOG_MAX（800）：DOM 节点比内存对象贵得多，日志页不在前台时
   // 用户根本看不到更早的内容
   while (logBox.childElementCount > 800) logBox.firstElementChild.remove()
-  if ($('#log-follow').checked) logBox.scrollTop = logBox.scrollHeight
+  scheduleFollow()
+}
+
+// 每条日志都 scrollTop = scrollHeight 会强制同步 layout —— TUN 全局捕获时内核
+// 每个连接都打一条 info，高频下日志页就是「面板怎么这么卡」的主要来源。
+// 用 rAF 合帧：一帧最多滚一次，视觉上完全一样，代价从 O(n) 降到每帧 1 次。
+let followPending = false
+function scheduleFollow() {
+  if (followPending) return
+  followPending = true
+  requestAnimationFrame(() => {
+    followPending = false
+    if ($('#log-follow').checked) logBox.scrollTop = logBox.scrollHeight
+  })
 }
 
 function connectStream() {
